@@ -552,6 +552,11 @@ bool lookupEndpoint(const QString &host, quint16 epmPort, const QByteArray &ifac
     QByteArray stub;
     putLe32(stub, 0); // inquiry_type: ept_tower
     putLe32(stub, 0); // object: null referent
+    // The interface is a `[in,ptr]` argument, so its referent sits in the
+    // fixed part and the id follows it. This word was missing, which put every
+    // field after it four bytes early and made a stock epmapper read the id's
+    // first word as the referent and then run off the end of the stub.
+    putLe32(stub, 0x00020000u);
     stub.append(ifaceUuid);
     putLe16(stub, major);
     putLe16(stub, minor);

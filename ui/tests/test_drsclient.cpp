@@ -210,7 +210,10 @@ struct SharedObjects {
 class EpmStubServer : public QObject
 {
 public:
-    explicit EpmStubServer(quint16 dynamicPort) : m_dynamicPort(dynamicPort)
+    explicit EpmStubServer(quint16 dynamicPort,
+                           std::function<void(const QByteArray &)> recorder = {})
+        : m_dynamicPort(dynamicPort)
+        , m_recorder(std::move(recorder))
     {
         m_server.listen(QHostAddress::LocalHost, 0);
         connect(&m_server, &QTcpServer::newConnection, this, [this]() {
@@ -250,8 +253,11 @@ private:
                                | (quint32(quint8(pdu.at(15))) << 24);
         if (type == 11)
             socket->write(bindAck(callId));
-        else if (type == 0)
+        else if (type == 0) {
+            if (m_recorder)
+                m_recorder(pdu.mid(24)); // the request stub, past the header
             socket->write(lookupReply(callId));
+        }
     }
 
     static void appendLe16(QByteArray &out, quint16 value)
@@ -334,6 +340,7 @@ private:
 
     QTcpServer m_server;
     quint16 m_dynamicPort;
+    std::function<void(const QByteArray &)> m_recorder;
     QHash<QTcpSocket *, QByteArray> m_buffers;
 };
 
@@ -361,6 +368,14 @@ public:
     void waitUntilListening()
     {
         m_ready.acquire();
+    }
+
+    // The ept_lookup stub the client sent through the mapper, so a test can
+    // check the bytes rather than only that the query was answered.
+    QByteArray epmLookupStub()
+    {
+        QMutexLocker lock(&m_epmMutex);
+        return m_epmStub;
     }
 
     quint16 port() const { return m_port; }
@@ -439,7 +454,10 @@ protected:
         });
         const bool listening = server.listen(0);
         m_port = listening ? server.serverPort() : 0;
-        EpmStubServer epm(m_port);
+        EpmStubServer epm(m_port, [this](const QByteArray &stub) {
+            QMutexLocker lock(&m_epmMutex);
+            m_epmStub = stub;
+        });
         m_epmPort = epm.port();
         m_ready.release();
         if (listening)
@@ -453,6 +471,8 @@ private:
     quint16 m_port = 0;
     quint16 m_epmPort = 0;
     QMutex m_serverMutex;
+    QMutex m_epmMutex;
+    QByteArray m_epmStub;
     DrsServer *m_server = nullptr;
     QSemaphore m_ready;
 };
@@ -666,6 +686,23 @@ private slots:
         QString error;
         QVERIFY2(client.connectToPeer(&error), qPrintable(error));
         QCOMPARE(client.peerPort(), peer.port());
+
+        // The query that found it, in the shape a stock epmapper reads: the
+        // inquiry, a null object referent, the interface's referent and then
+        // the id it points at, which is 60 bytes in all. Writing the id where
+        // the referent belongs put every later field four bytes early and a
+        // Samba mapper answered with `Pull bytes 4` and a reset.
+        const QByteArray lookup = peer.epmLookupStub();
+        QCOMPARE(lookup.size(), 60);
+        QCOMPARE(readU32(lookup.mid(0, 4)), 0u); // inquiry
+        QCOMPARE(readU32(lookup.mid(4, 4)), 0u); // object: absent
+        QVERIFY(readU32(lookup.mid(8, 4)) != 0); // interface referent: present
+        QCOMPARE(lookup.mid(12, 16), Drs::interface().uuid);
+        QCOMPARE(readU32(lookup.mid(28, 4)), 4u); // major 4, minor 0
+        QCOMPARE(readU32(lookup.mid(32, 4)), 1u); // vers_option
+        QCOMPARE(lookup.mid(36, 20), QByteArray(20, '\0')); // entry handle
+        QCOMPARE(readU32(lookup.mid(56, 4)), 4u);            // max_ents
+
         QVERIFY2(client.bindInterface(&error), qPrintable(error));
         QVERIFY2(client.dsBind(&error), qPrintable(error));
 
