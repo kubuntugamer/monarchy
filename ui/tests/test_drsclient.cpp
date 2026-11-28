@@ -503,6 +503,29 @@ private slots:
         QVERIFY(!user->attributes.value(QStringLiteral("objectGUID")).isEmpty());
     }
 
+    // A DsBind reply from a stock DC, byte for byte as Samba 4.24.7 sent it:
+    // a 48-byte info block, so 84 bytes in all, with the handle at 60 and the
+    // status at 80. The parser used to require 88 and refused this reply.
+    void acceptsTheEightyFourByteBindReplyAStockDcSends()
+    {
+        const QByteArray reply = QByteArray::fromHex(
+            "0800020030000000300000006fffff2f5d2dcb4d5d666e4e9a69e76bfcdf3b0f"
+            "000000000000000002000000c1761131d2a4344eb707967c37822bc500000000"
+            "362c52905e365f439b72b181ca85fccb00000000");
+        QCOMPARE(reply.size(), 84);
+
+        QByteArray handle;
+        quint32 werr = 1;
+        QVERIFY(DrsWire::parseDsBindReply(reply, &handle, &werr));
+        QCOMPARE(werr, quint32(0));
+        QCOMPARE(handle.toHex(),
+                 QByteArrayLiteral("00000000362c52905e365f439b72b181ca85fccb"));
+
+        // The last word is load-bearing: a reply cut before the status is not
+        // a reply.
+        QVERIFY(!DrsWire::parseDsBindReply(reply.left(80), &handle, &werr));
+    }
+
     // A capped cycle reports fMoreData and the cursor it reached, and asking
     // again from that cursor delivers the rest. This is the loop a pull
     // replication runs.

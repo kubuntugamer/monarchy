@@ -664,7 +664,11 @@ QByteArray dsBindRequest()
 
 bool parseDsBindReply(const QByteArray &stub, QByteArray *handle, quint32 *werr)
 {
-    if (!handle || !werr || stub.size() < 88)
+    // The floor is the fixed part alone: the array and structure header, the
+    // handle and the status. The info block between them is as long as its own
+    // count says, which is 48 bytes from Samba 4.24.7 and 52 from this server,
+    // so requiring the larger reply refused a valid one.
+    if (!handle || !werr || stub.size() < 12 + kHandleSize + 4)
         return false;
     if (readLe32(stub, 0) == 0) // ppextServer: a DsBind reply always carries it
         return false;
