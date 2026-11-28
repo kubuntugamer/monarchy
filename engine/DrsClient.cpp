@@ -711,13 +711,21 @@ QByteArray getNCChangesRequest(const QByteArray &handle, const QString &ncDn,
     putLe32(stub, 0); // PrefixTableDest.PrefixCount
     putLe32(stub, 0); // pPrefixEntry
 
+    // The identifier's counts are the ones a stock client writes: the
+    // conformant count carries the terminator, NameLen does not, and the byte
+    // size is the fixed part (12 + 16 + the 28-byte SID slot) plus the
+    // characters — the same arithmetic updateRefsRequest uses, and the reason
+    // Samba's own stub reads 96 for a 19-character name. Writing the count into
+    // NameLen failed on a stock server as `got 20 expected 21`, which is the
+    // array check comparing the two words.
     const QByteArray chars = Ndr::utf16le(ncDn + QChar(u'\0'));
-    putLe32(stub, quint32(chars.size() / 2)); // conformant character count
-    putLe32(stub, 60 + quint32(chars.size())); // structLen
+    const quint32 units = quint32(chars.size() / 2);
+    putLe32(stub, units);                  // conformant count, terminator included
+    putLe32(stub, 56 + quint32(chars.size())); // structLen
     putLe32(stub, 0);                          // SidLen
     stub.append(QByteArray(16, '\0'));         // Guid
     stub.append(QByteArray(28, '\0'));         // Sid slot
-    putLe32(stub, quint32(chars.size() / 2));  // NameLen
+    putLe32(stub, units - 1);                  // NameLen, terminator excluded
     stub.append(chars);
     return stub;
 }

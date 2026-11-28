@@ -526,6 +526,24 @@ private slots:
         QVERIFY(!DrsWire::parseDsBindReply(reply.left(80), &handle, &werr));
     }
 
+    // The naming context in a GetNCChanges request is a DSNAME, and its two
+    // counts are not the same number: the conformant count carries the
+    // terminator, NameLen does not, and the byte size sums the fixed part and
+    // the characters. A stock server refused a stub whose NameLen repeated the
+    // conformant count (`got 20 expected 21`), so the offsets are pinned
+    // against the values its own 272-byte request carries for the same name.
+    void aGetNCChangesRequestCountsTheNameWithoutItsTerminator()
+    {
+        const QByteArray stub = DrsWire::getNCChangesRequest(
+            QByteArray(DrsWire::kHandleSize, '\0'), QStringLiteral("DC=cyberdyne,DC=lan"), 0,
+            1000);
+        QCOMPARE(stub.size(), 244);
+        QCOMPARE(readU32(stub.mid(0x94, 4)), 96u);  // structLen: 56 + 40
+        QCOMPARE(readU32(stub.mid(0xc8, 4)), 19u);  // NameLen: the characters
+        QCOMPARE(readU32(stub.mid(0x90, 4)), 20u);  // conformant count: with the NUL
+        QCOMPARE(stub.mid(0xcc), Ndr::utf16le(QStringLiteral("DC=cyberdyne,DC=lan\0")));
+    }
+
     // A capped cycle reports fMoreData and the cursor it reached, and asking
     // again from that cursor delivers the rest. This is the loop a pull
     // replication runs.
