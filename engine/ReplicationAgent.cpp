@@ -5,6 +5,8 @@
 
 #include "DrsClient.h"
 
+#include <QHostAddress>
+#include <QHostInfo>
 #include <QTimeZone>
 
 namespace {
@@ -20,6 +22,18 @@ int slotIndex(const QDateTime &utc)
     const int secondsOfDay =
         stamp.time().hour() * 3600 + stamp.time().minute() * 60 + stamp.time().second();
     return daysSinceSunday * 96 + secondsOfDay / ReplicationAgent::kSlotSeconds;
+}
+
+// Whether a source address can be dialled from here. A literal address needs no
+// resolver; a name has to resolve before the connect, and a DSA name that only
+// the peer's own DNS knows resolves nowhere else.
+bool resolvesLocally(const QString &host)
+{
+    QHostAddress literal;
+    if (literal.setAddress(host))
+        return true;
+    const QHostInfo info = QHostInfo::fromName(host);
+    return info.error() == QHostInfo::NoError && !info.addresses().isEmpty();
 }
 
 bool bitSet(const QByteArray &schedule, int slot)
@@ -40,6 +54,15 @@ void ReplicationAgent::setSource(const QString &host, quint16 port)
 {
     m_host = host;
     m_port = port;
+    // A new source is announced on its own account, whether or not it falls
+    // back to the same address the old one did.
+    m_announcedFallback.clear();
+}
+
+void ReplicationAgent::setFallbackSource(const QString &host, quint16 port)
+{
+    m_fallbackHost = host;
+    m_fallbackPort = port;
 }
 
 void ReplicationAgent::setCredentials(const QString &domain, const QString &user,
@@ -141,8 +164,28 @@ int ReplicationAgent::pullOnce(QString *error)
     if (!m_sink)
         return fail(QStringLiteral("no store to apply the changes to"));
 
+    // The published name first; the configured partner when it does not resolve
+    // here. The fallback is reported once, because a pull that follows it every
+    // few seconds would otherwise say so every few seconds.
+    QString host = m_host;
+    quint16 port = m_port;
+    const bool fellBack = !m_fallbackHost.isEmpty() && !resolvesLocally(m_host);
+    if (fellBack) {
+        host = m_fallbackHost;
+        if (m_fallbackPort != 0)
+            port = m_fallbackPort;
+    }
+    // The address the pull actually talks to, which is the one the summaries
+    // below name: reporting the name a fallback replaced would describe a
+    // connection that was never made.
+    const QString dialed = QStringLiteral("%1:%2").arg(host).arg(port == 0 ? m_epmPort : port);
+    if (fellBack && m_announcedFallback != dialed) {
+        m_announcedFallback = dialed;
+        emit sourceUnresolved(m_host, dialed);
+    }
+
     DrsClient client;
-    client.setPeer(m_host, m_port);
+    client.setPeer(host, port);
     client.setEpmPort(m_epmPort);
     if (m_credentialsSet)
         client.setCredentials(m_domain, m_user, m_password);
@@ -207,11 +250,11 @@ int ReplicationAgent::pullOnce(QString *error)
                                            "the source records it as repsTo")
                                 .arg(m_dsaName)
                                 .arg(m_ncs.size())
-                                .arg(source()));
+                                .arg(dialed));
         } else {
             emit registrationFailed(
                 QStringLiteral("The reverse registration with %1 failed: %2")
-                    .arg(source(), failure));
+                    .arg(dialed, failure));
         }
     }
 
@@ -220,7 +263,7 @@ int ReplicationAgent::pullOnce(QString *error)
 
     emit pulled(QStringLiteral("pulled %1 object(s) from %2 in %3 cycle(s) over %4 naming context(s)")
                     .arg(applied)
-                    .arg(source())
+                    .arg(dialed)
                     .arg(cycles)
                     .arg(m_ncs.size()));
     return applied;

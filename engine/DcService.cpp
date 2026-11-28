@@ -1349,6 +1349,20 @@ bool DcService::start(const QString &dcDir)
         return configuredReplicaHostPort;
     };
 
+    // A connection object the KCC writes names the partner by its published DSA
+    // name, which only a resolver that knows this forest can answer. Where it
+    // cannot be answered, the partner dc.conf names is still the partner: the
+    // agent dials that address rather than failing against the name.
+    if (!configuredReplicaHostName.isEmpty())
+        m_replicationAgent->setFallbackSource(configuredReplicaHostName,
+                                              configuredReplicaHostPort);
+    connect(m_replicationAgent, &ReplicationAgent::sourceUnresolved, this,
+            [this](const QString &name, const QString &fallback) {
+                emit statusMessage(tr("Replication source %1 does not resolve here; pulling "
+                                      "from %2 instead.")
+                                       .arg(name, fallback));
+            });
+
     connect(m_drsServer, &DrsServer::replicaSourceAdded, this,
             [this, parseAddress, configuredPortFor](const QString &address, const QString &) {
                 QString host;

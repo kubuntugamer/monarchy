@@ -36,6 +36,13 @@ public:
     // A DC publishes DRSUAPI on a dynamic port, so the port may be left 0 and
     // resolved through the source's endpoint mapper.
     void setSource(const QString &host, quint16 port = 0);
+    // What to dial when the configured source names a machine this host cannot
+    // resolve. A connection object the KCC writes names the partner by its
+    // published DSA name, and a name only the peer's own DNS knows is not
+    // dialable: the pull would fail against it forever. dc.conf's
+    // replicaHost:replicaPort is what an administrator actually configured, so
+    // it stands in for the name rather than the pull giving up on it.
+    void setFallbackSource(const QString &host, quint16 port = 0);
     void setEpmPort(quint16 port) { m_epmPort = port; }
     void setCredentials(const QString &domain, const QString &user, const QString &password);
     void setNamingContext(const QString &dn);
@@ -87,6 +94,9 @@ public:
     int pullOnce(QString *error = nullptr);
 
 signals:
+    // The source stopped resolving and the pull is following the fallback
+    // address instead. Emitted once per address, not once per cycle.
+    void sourceUnresolved(const QString &name, const QString &fallback);
     void pulled(const QString &summary);
     void registered(const QString &summary);
     void registrationFailed(const QString &detail);
@@ -94,7 +104,12 @@ signals:
 private:
     QString m_host;
     quint16 m_port = 0;
+    QString m_fallbackHost;
+    quint16 m_fallbackPort = 0;
     quint16 m_epmPort = 135;
+    // The fallback address last reported, so a failing name is announced once
+    // rather than on every cycle of a five-second interval.
+    QString m_announcedFallback;
     QString m_domain;
     QString m_user;
     QString m_password;

@@ -937,6 +937,59 @@ private slots:
         QVERIFY(peer.wait(5000));
     }
 
+    // A source is named the way the KCC names one — by its published DSA name —
+    // and a name nothing resolves here is not dialable. The pull follows the
+    // address dc.conf configured instead of failing against the name every
+    // cycle, and says so once.
+    void anUnresolvableSourceFallsBackToTheConfiguredPartner()
+    {
+        LdapServer source;
+        source.addObject(domainObject());
+        source.addObject(alice());
+
+        SharedObjects shared;
+        shared.set(source.objects() + source.tombstones());
+
+        DrsServerThread peer([&shared]() { return shared.snapshot(); }, config());
+        peer.start();
+        peer.waitUntilListening();
+        QVERIFY(peer.port() != 0);
+
+        LdapServer target;
+        ReplicationAgent agent;
+        // .invalid never resolves (RFC 2606), which is what a partner's DSA
+        // name looks like from a host whose resolver does not know the forest.
+        agent.setSource(QStringLiteral("dc1.two.example.invalid"), 0);
+        agent.setFallbackSource(QStringLiteral("127.0.0.1"), peer.port());
+        agent.setNamingContext(kBaseDn);
+        agent.setSink([&target](const QList<DirectoryObject> &objects) {
+            return target.applyReplication(objects);
+        });
+
+        QString unresolvedName;
+        QString fellBackTo;
+        int announcements = 0;
+        connect(&agent, &ReplicationAgent::sourceUnresolved, this,
+                [&](const QString &name, const QString &fallback) {
+                    unresolvedName = name;
+                    fellBackTo = fallback;
+                    ++announcements;
+                });
+
+        QString error;
+        QVERIFY2(agent.pullOnce(&error) >= 0, qPrintable(error));
+        QVERIFY(liveObject(target, QStringLiteral("alice")).has_value());
+        QCOMPARE(unresolvedName, QStringLiteral("dc1.two.example.invalid"));
+        QCOMPARE(fellBackTo, QStringLiteral("127.0.0.1:%1").arg(peer.port()));
+        // Once per address: the second cycle finds the name unresolved again and
+        // stays quiet about it.
+        QVERIFY2(agent.pullOnce(&error) >= 0, qPrintable(error));
+        QCOMPARE(announcements, 1);
+
+        peer.quit();
+        QVERIFY(peer.wait(5000));
+    }
+
     // A wrong password completes the transport bind and the challenge, then the
     // first call is refused: the client never gets a usable session.
     void aWrongPasswordIsRefused()
