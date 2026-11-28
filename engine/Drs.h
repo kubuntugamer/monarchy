@@ -24,9 +24,9 @@
 // same store SAMR, LSAD, Netlogon and LDAP serve, filtered by uSNChanged the
 // way AD serves change state, plus DsCrackNames and DsGetDomainControllerInfo
 // for the name and DC lookups a DCSync-style client makes first.
-// DsReplicaSync and DsReplicaUpdateRefs are
-// answered as the lifecycle calls a replication cycle makes; other calls are
-// refused with kWerrNotSupported rather than described falsely.
+// DsReplicaSync asks the daemon
+// for a pull and DsReplicaUpdateRefs records a replica of this DSA; other calls
+// are refused with kWerrNotSupported rather than described falsely.
 
 // A replication source registered with DsReplicaAdd: the naming context it
 // feeds and the address to pull from. DsReplicaMod addresses such a link by the
@@ -126,6 +126,12 @@ signals:
                                const QString &ncDn);
     void replicaSourceRemoved(const QString &address, const QString &ncDn);
     void replicaDestinationAdded(const QString &ncDn, const QString &destDsaName);
+
+    // A DsReplicaSync call was accepted. It names one naming context and the
+    // stub carries no measured position for that name, so the signal names
+    // none: the daemon pulls every naming context it replicates, which is a
+    // superset of the one asked for.
+    void replicaSyncRequested();
 
 private:
     QByteArray drsBind(const QByteArray &stub);

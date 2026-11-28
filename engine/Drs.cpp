@@ -1339,9 +1339,17 @@ QByteArray DrsServer::drsUnbind(const QByteArray &stub)
     return writer.take();
 }
 
-// DsReplicaSync (opnum 2) and DsUpdateRefs (opnum 4): the lifecycle calls a
-// replication cycle makes around GetNCChanges. Both answer from handle
-// validity; the cycle itself is served by DsGetNCChanges.
+// DsReplicaSync (opnum 2): a peer asking this DSA to pull now. The reply is
+// only an acknowledgement, so acknowledging without pulling would be a lie a
+// peer cannot see; the pull itself is served by DsGetNCChanges after the
+// daemon drives its agent.
+//
+// The call names one naming context, but where the body carries that name has
+// not been measured here yet — there is no captured stub for this opnum, and
+// writing one from the IDL is how a reader ends up agreeing with itself. Only
+// the handle is read, so the pull it triggers covers every naming context this
+// DC replicates: a superset of the one named, with the USN cursors making the
+// extra ones cost nothing. The signal carries no name for the same reason.
 QByteArray DrsServer::drsReplicaSync(const QByteArray &stub)
 {
     Ndr::Reader reader(stub);
@@ -1350,6 +1358,8 @@ QByteArray DrsServer::drsReplicaSync(const QByteArray &stub)
         return QByteArray();
     if (!m_handles.contains(guidFromBytes(handleBytes)))
         return stubReply(kWerrInvalidHandle);
+    emit requestReceived(QStringLiteral("DsReplicaSync asks for a pull"));
+    emit replicaSyncRequested();
     return stubReply(kWerrOk);
 }
 

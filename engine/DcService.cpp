@@ -1187,6 +1187,23 @@ bool DcService::start(const QString &dcDir)
     m_drsServer->setAuthenticator(authenticator);
     connect(m_drsServer, &DrsServer::requestReceived, this,
             [this](const QString &operation) { emit statusMessage(operation); });
+    // A notification is a request to pull now, not a lifecycle call to
+    // acknowledge and forget. The call names one naming context and the
+    // acceptor cannot read that name yet, so the cycle covers all of them; the
+    // existing timer is reused rather than a second one, so a burst of
+    // notifications is one pending pull, and start(0) runs the cycle from the
+    // event loop — after the reply is on the wire, never inside the call that
+    // asked for it.
+    connect(m_drsServer, &DrsServer::replicaSyncRequested, this, [this]() {
+        if (!m_replicationAgent || m_replicationAgent->source().isEmpty()) {
+            emit statusMessage(
+                tr("A peer asked for a pull (DsReplicaSync) but no replication partner is "
+                   "configured."));
+            return;
+        }
+        if (m_replicaTimer)
+            m_replicaTimer->start(0);
+    });
     // A destination another DC registered is kept in the directory as this
     // DSA's repsTo, so the announcement outlives the process that received it.
     connect(m_drsServer, &DrsServer::replicaDestinationAdded, this,

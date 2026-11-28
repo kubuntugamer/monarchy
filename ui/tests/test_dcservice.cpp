@@ -217,6 +217,7 @@ private slots:
     void keepsReplicaLinkAsAConnectionObject();
     void kccAddsTheConnectionASecondDcInTheSiteNeeds();
     void usesTheConfiguredPortWhenTheLinkNamesThePartnerByName();
+    void aReplicaSyncNotificationStartsAPull();
     void rotatesATrustPasswordThatIsThirtyDaysOld();
     void commitsClientWritesWhileItRuns();
 };
@@ -834,6 +835,95 @@ void DcServiceTest::usesTheConfiguredPortWhenTheLinkNamesThePartnerByName()
                             .arg(port)
                             .arg(spoken.join(QStringLiteral(" | ")))));
     QVERIFY2(!fellBackToEpm, "the pull fell back to the endpoint mapper on 135");
+}
+
+// A peer's notification (DsReplicaSync) means "pull now", and answering it with
+// an OK without pulling is a lie the peer cannot see. With the interval at five
+// minutes, the only cycle that can start within seconds of the call is the one
+// it asked for — which is what makes the acknowledgement and the pull
+// distinguishable in the messages the daemon leaves behind.
+void DcServiceTest::aReplicaSyncNotificationStartsAPull()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    ProvisionConfig config;
+    config.realm = QStringLiteral("NOTIFY.EXAMPLE.ORG");
+    config.netbiosDomain = QStringLiteral("NOTIFY");
+    config.adminPassword = QStringLiteral("Secret123!");
+    config.targetDir = dir.path();
+    config.devPorts = true;
+    const ProvisionResult result = provisionDomain(config);
+    QVERIFY2(result.ok, qPrintable(result.error));
+    moveTakenPorts(dir.path());
+
+    // Nothing listens here, so the cycle that starts ends in a failed pull whose
+    // message names the address it dialled. The port is drawn away from the ones
+    // dc.conf declares, since a pull that dialled this DC's own DRS port would
+    // measure the wrong thing.
+    const QMap<QString, quint16> ports = declaredPorts(dir.path());
+    quint16 partnerPort = 0;
+    for (int attempt = 0; attempt < 8 && partnerPort == 0; ++attempt) {
+        const quint16 candidate = freePort();
+        if (candidate != 0 && !ports.values().contains(candidate))
+            partnerPort = candidate;
+    }
+    QVERIFY(partnerPort != 0);
+    const QString partner = QStringLiteral("127.0.0.1:%1").arg(partnerPort);
+    {
+        QSettings conf(dir.path() + QStringLiteral("/dc.conf"), QSettings::IniFormat);
+        conf.setValue(QStringLiteral("replicaHost"), QStringLiteral("127.0.0.1"));
+        conf.setValue(QStringLiteral("replicaPort"), partnerPort);
+        conf.setValue(QStringLiteral("replicaIntervalSeconds"), 300);
+        conf.sync();
+    }
+
+    DcService service;
+    QSignalSpy messages(&service, &DcService::statusMessage);
+    QVERIFY2(service.start(dir.path()), "the daemon refused to start with a partner configured");
+
+    DrsServer *drs = service.findChild<DrsServer *>();
+    QVERIFY2(drs, "the running service has no DRSUAPI endpoint");
+
+    const auto pullMessages = [&messages]() {
+        QStringList pulls;
+        for (const QString &line : spokenMessages(messages)) {
+            if (line.contains(QStringLiteral("Replication pull from")))
+                pulls.append(line);
+        }
+        return pulls;
+    };
+    const auto drain = [](int milliseconds) {
+        QElapsedTimer waited;
+        waited.start();
+        while (waited.elapsed() < milliseconds)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+    };
+
+    // Five minutes is the configured interval, so a pull this early could only
+    // have come from the notification.
+    drain(1500);
+    QCOMPARE(pullMessages().size(), 0);
+
+    const QByteArray handle = drs->handleCall(0, bindRequest()).mid(64, 20);
+    // A forged handle is refused, and a refusal asks for no cycle either.
+    QCOMPARE(readLe32(drs->handleCall(2, QByteArray(20, '\x7f')), 0), quint32(0x000006f7));
+    drain(1500);
+    QCOMPARE(pullMessages().size(), 0);
+
+    QCOMPARE(readLe32(drs->handleCall(2, handle), 0), quint32(0));
+    QElapsedTimer waited;
+    waited.start();
+    while (waited.elapsed() < 15000 && pullMessages().isEmpty())
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 200);
+    const QStringList pulls = pullMessages();
+    const QStringList spoken = spokenMessages(messages);
+    service.stop();
+    QVERIFY2(!pulls.isEmpty(),
+             qPrintable(QStringLiteral("DsReplicaSync started no pull: %1")
+                            .arg(spoken.join(QStringLiteral(" | ")))));
+    QVERIFY2(pulls.first().contains(partner),
+             qPrintable(QStringLiteral("the pull dialled something else: %1").arg(pulls.first())));
 }
 
 // A trust's password is not a static secret: the DC that holds the PDC emulator

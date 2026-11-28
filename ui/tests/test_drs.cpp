@@ -554,9 +554,14 @@ private slots:
         const QByteArray bindReply = server.handleCall(0, bindRequest());
         const QByteArray handle = bindReply.mid(64, 20);
 
+        // A notification is what starts a pull on the daemon's agent, so the
+        // acknowledgement and the signal are measured together: an OK with no
+        // signal is the peer being told it was served when nothing was asked.
+        QSignalSpy pulls(&server, &DrsServer::replicaSyncRequested);
         const QByteArray sync = server.handleCall(2, handle);
         QCOMPARE(sync.size(), 4);
         QCOMPARE(readLe32(sync, 0), quint32(0));
+        QCOMPARE(pulls.count(), 1);
         const QByteArray update = server.handleCall(
             4, updateRefsRequest(handle, QStringLiteral("DC=corp,DC=example,DC=com"),
                                  QByteArray(16, '\x11'),
@@ -566,10 +571,12 @@ private slots:
         QCOMPARE(update.size(), 4);
         QCOMPARE(readLe32(update, 0), quint32(0));
 
-        // A forged handle is still refused, so these are not unconditional.
+        // A forged handle is still refused, so these are not unconditional —
+        // and a refusal asks for no pull.
         QByteArray forged(20, '\x7f');
         QCOMPARE(readLe32(server.handleCall(2, forged), 0), quint32(0x000006f7));
         QCOMPARE(readLe32(server.handleCall(4, forged), 0), quint32(0x000006f7));
+        QCOMPARE(pulls.count(), 1);
 
         // The numbers those methods actually own must not be answered here.
         QCOMPARE(readLe32(server.handleCall(21, handle), 0), quint32(0x57));
