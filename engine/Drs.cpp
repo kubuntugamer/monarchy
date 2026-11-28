@@ -523,10 +523,12 @@ Node prefixTableNode(Referents &refs)
     return table;
 }
 
-// One DSNAME out of the request arm's deferred region. StringName is a
-// conformant array, so its size information precedes the whole struct
-// (MS-RPCE 14.3.7.2): count, structLen, SidLen, GUID, the fixed 28-byte SID
-// slot, NameLen, then the UTF-16 characters.
+// One DSNAME, or the drsuapi_DsReplicaObjectIdentifier that stands in for one,
+// out of the deferred region of a request. The name is a conformant array, so
+// its size information precedes the whole struct (MS-RPCE 14.3.7.2): the
+// maximum count, the struct's byte length, the SID length, the GUID, the fixed
+// 28-byte SID slot, the character count, then the UTF-16 characters. A captured
+// stock-client stub carries all seven, so a naming context may arrive with them.
 bool readDsName(Ndr::Reader *reader, QString *dn, QUuid *guidOut,
                 QByteArray *sidOut, quint32 *sidLenOut)
 {
@@ -553,35 +555,6 @@ bool readDsName(Ndr::Reader *reader, QString *dn, QUuid *guidOut,
                              int(preCount));
     if (dn->endsWith(QLatin1Char('\0')))
         dn->chop(1);
-    return true;
-}
-
-// drsuapi_DsReplicaObjectIdentifier as a peer marshals it (librpc/idl/drsuapi.idl):
-// the three __ndr_size words are [value] fields and so never reach the wire,
-// which leaves the GUID, the fixed 28-byte SID slot and the DN as a conformant
-// array of UTF-16 characters. A naming context offered this way carries the DN
-// alone: its GUID and SID are zero.
-bool readObjectIdentifier(Ndr::Reader *reader, QString *dn, QUuid *guidOut)
-{
-    QByteArray guid;
-    QByteArray sid;
-    if (!reader->bytes(16, &guid) || !reader->bytes(28, &sid))
-        return false;
-    *guidOut = guidFromBytes(guid);
-    quint32 count = 0;
-    if (!reader->u32(&count) || count == 0 || count > 4096)
-        return false;
-    QByteArray chars;
-    if (!reader->bytes(int(count) * 2, &chars))
-        return false;
-    reader->align(4);
-    QString value = QString::fromUtf16(reinterpret_cast<const char16_t *>(chars.constData()),
-                                       int(count));
-    while (value.endsWith(QChar(u'\0')))
-        value.chop(1);
-    if (value.isEmpty())
-        return false;
-    *dn = value;
     return true;
 }
 
@@ -1823,7 +1796,10 @@ QByteArray DrsServer::drsReplicaGetInfo(const QByteArray &stub)
 // Level 1 is what a join sends: the naming context, the destination DSA's GUID,
 // the name that resolves to it, and the options word (DRS_ADD_REF |
 // DRS_DEL_REF | DRS_WRIT_REP = 0x1c). Higher levels carry shapes nobody sends
-// here, so they are refused rather than half-read.
+// here, so they are refused rather than half-read. The body of the request is
+// the one a measured stock-client stub carries, not the one this tree's client
+// used to write: Samba puts three words between the level and the GUID and
+// spells the naming context with its array header first.
 QByteArray DrsServer::drsUpdateRefs(const QByteArray &stub)
 {
     Ndr::Reader reader(stub);
@@ -1841,19 +1817,28 @@ QByteArray DrsServer::drsUpdateRefs(const QByteArray &stub)
 
     quint32 ncReferent = 0;
     quint32 nameReferent = 0;
+    quint32 leading = 0;
     QByteArray destGuidBytes;
     quint32 options = 0;
-    // The field order is the IDL's: both pointers, then the GUID, then the
-    // options word (drsuapi_DsReplicaUpdateRefsRequest1).
-    if (!reader.u32(&ncReferent) || !reader.u32(&nameReferent)
+    // Samba writes three words between the level and the GUID: a one, then two
+    // 0xaef1aef1 filler words standing where the struct's two `[ref]` pointer
+    // slots are (drsuapi_DsReplicaUpdateRefsRequest1). Its own reader steps over
+    // them without interpreting them, so the values are not checked here: only
+    // the positions are, and those come from a captured stub.
+    if (!reader.u32(&ncReferent) || !reader.u32(&nameReferent) || !reader.u32(&leading)
         || !reader.bytes(16, &destGuidBytes) || !reader.u32(&options))
         return QByteArray();
     if (ncReferent == 0)
         return stubReply(kWerrDrsInvalidParameter);
 
+    // The naming context's body is the identifier as Samba marshals it, which
+    // carries its own array header before the GUID, SID slot and characters;
+    // readDsName reads that shape.
     QString ncDn;
     QUuid ncGuid;
-    if (!readObjectIdentifier(&reader, &ncDn, &ncGuid))
+    QByteArray ncSid;
+    quint32 ncSidLen = 0;
+    if (!readDsName(&reader, &ncDn, &ncGuid, &ncSid, &ncSidLen) || ncDn.isEmpty())
         return stubReply(kWerrDrsInvalidParameter);
 
     // The deferred bodies follow in pointer order: the naming context first,

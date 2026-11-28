@@ -725,36 +725,48 @@ QByteArray updateRefsRequest(const QByteArray &handle, const QString &ncDn,
     QByteArray stub = handle.left(kHandleSize);
     if (stub.size() < kHandleSize)
         stub.append(QByteArray(kHandleSize - stub.size(), '\0'));
-    putLe32(stub, 1);                 // level: V1
-    putLe32(stub, 0x00020000u);       // naming_context referent
-    putLe32(stub, destDsaName.isEmpty() ? 0u : 0x00020001u);
+    putLe32(stub, 1); // level: V1
+    // Samba's marshaller puts three words between the level and the GUID: a
+    // one, then two 0xaef1aef1 filler words where the struct's two `[ref]`
+    // pointer slots sit. A reader steps over the slots without looking at
+    // them, so these are copied from a captured stock-client stub rather than
+    // chosen, and a peer that reads them strictly sees what it writes itself.
+    putLe32(stub, 1);
+    putLe32(stub, 0xaef1aef1u);
+    putLe32(stub, 0xaef1aef1u);
     stub.append(guidBytes(destDsa));  // dest_dsa_guid
     putLe32(stub, options);
 
-    // The naming context is a drsuapi_DsReplicaObjectIdentifier: its three
-    // __ndr_size words are [value] fields and so are not on the wire, leaving
-    // the GUID, the fixed 28-byte SID slot and the DN as a conformant array of
-    // UTF-16 characters. A join offers the DN alone, with a zero GUID and SID.
+    // The naming context is a drsuapi_DsReplicaObjectIdentifier, and its body
+    // on the wire is the one Samba writes: the conformant array's maximum count
+    // (terminator included) and the identifier's byte size, the SID's length,
+    // the GUID, the fixed 28-byte SID slot, the character count (terminator
+    // excluded) and the UTF-16 characters. A join offers the DN alone, with a
+    // zero GUID and SID, so the SID length is zero.
     const QByteArray chars = Ndr::utf16le(ncDn + QChar(u'\0'));
+    const quint32 units = quint32(chars.size() / 2);
+    const quint32 fixedBytes = 12 + 16 + 28; // the three size words, GUID, SID slot
+    putLe32(stub, units);
+    putLe32(stub, 2u * units + fixedBytes);
+    putLe32(stub, 0);
     stub.append(QByteArray(16 + 28, '\0'));
-    putLe32(stub, quint32(chars.size() / 2));
+    putLe32(stub, units - 1);
     stub.append(chars);
     // NDR aligns the next deferred body: the characters end on a half-word
     // when the DN length is odd, and the name starts after it.
     while (stub.size() % 4 != 0)
         stub.append('\0');
 
-    if (!destDsaName.isEmpty()) {
-        // [charset(DOS),string]: single bytes, and both counts carry the
-        // terminator.
-        const QByteArray nameBytes = destDsaName.toLatin1() + '\0';
-        putLe32(stub, quint32(nameBytes.size()));
-        putLe32(stub, 0);
-        putLe32(stub, quint32(nameBytes.size()));
-        stub.append(nameBytes);
-        while (stub.size() % 4 != 0)
-            stub.append('\0');
-    }
+    // The name is a deferred `[charset(DOS),string]` body, present even when it
+    // is empty (a lone terminator) so the body the referent promises always
+    // exists. Both counts carry the terminator.
+    const QByteArray nameBytes = destDsaName.toLatin1() + '\0';
+    putLe32(stub, quint32(nameBytes.size()));
+    putLe32(stub, 0);
+    putLe32(stub, quint32(nameBytes.size()));
+    stub.append(nameBytes);
+    while (stub.size() % 4 != 0)
+        stub.append('\0');
     return stub;
 }
 

@@ -455,40 +455,42 @@ QByteArray crackNamesRequest(const QByteArray &handle, const QString &name)
     return stub;
 }
 
-// A DsReplicaUpdateRefs level-1 request, laid out as librpc/idl/drsuapi.idl
-// declares drsuapi_DsReplicaUpdateRefsRequest1: the handle, the level, the
-// naming context's and the destination name's referents, the destination DSA's
-// GUID and the options word, then the two deferred bodies in pointer order —
-// the object identifier (GUID, the fixed 28-byte SID slot, the DN as a
-// conformant array) and the destination's DNS name as a DOS string. The
-// identifier's __ndr_size words are [value] fields and are not on the wire.
+// A DsReplicaUpdateRefs level-1 request with the body a stock Samba client
+// writes (drsuapi_DsReplicaUpdateRefsRequest1): the handle, the level, the three
+// words Samba puts before the GUID, the destination DSA's GUID and the options
+// word, then the two deferred bodies in pointer order — the naming context's
+// identifier, whose array header precedes its GUID, SID slot and characters, and
+// the destination's DNS name as a DOS string.
 QByteArray updateRefsRequest(const QByteArray &handle, const QString &ncDn,
                              const QByteArray &destGuid, const QString &destName,
                              quint32 options)
 {
     QByteArray out = handle;
-    appendLe32(out, 1u);          // level
-    appendLe32(out, 0x00020004u); // naming_context referent
-    appendLe32(out, destName.isEmpty() ? 0u : 0x00020005u); // dest_dsa_dns_name
+    appendLe32(out, 1u); // level
+    appendLe32(out, 1u);
+    appendLe32(out, 0xaef1aef1u);
+    appendLe32(out, 0xaef1aef1u);
     out.append(destGuid.leftJustified(16, '\0', true).left(16));
     appendLe32(out, options);
 
     const QByteArray chars = Ndr::utf16le(ncDn + QChar(u'\0'));
-    out.append(QByteArray(16 + 28, '\0')); // Guid and the SID slot
-    appendLe32(out, quint32(chars.size() / 2));
+    const quint32 units = quint32(chars.size() / 2);
+    appendLe32(out, units);              // maximum count, terminator included
+    appendLe32(out, 2u * units + 56u);   // the identifier's byte size
+    appendLe32(out, 0u);                 // the SID's length
+    out.append(QByteArray(16 + 28, '\0')); // GUID and the SID slot
+    appendLe32(out, units - 1);          // characters, terminator excluded
     out.append(chars);
     while (out.size() % 4 != 0)
         out.append('\0');
 
-    if (!destName.isEmpty()) {
-        const QByteArray bytes = destName.toLatin1() + '\0';
-        appendLe32(out, quint32(bytes.size()));
-        appendLe32(out, 0u);
-        appendLe32(out, quint32(bytes.size()));
-        out.append(bytes);
-        while (out.size() % 4 != 0)
-            out.append('\0');
-    }
+    const QByteArray bytes = destName.toLatin1() + '\0';
+    appendLe32(out, quint32(bytes.size()));
+    appendLe32(out, 0u);
+    appendLe32(out, quint32(bytes.size()));
+    out.append(bytes);
+    while (out.size() % 4 != 0)
+        out.append('\0');
     return out;
 }
 
@@ -728,6 +730,54 @@ private slots:
         QCOMPARE(readLe32(server.handleCall(4, otherLevel), 0), quint32(0x000020f5));
         QCOMPARE(readLe32(server.handleCall(4, QByteArray(20, '\x7f')), 0), quint32(0x000006f7));
         QCOMPARE(server.replicaDestinations().size(), 1);
+    }
+
+    // The stub a stock Samba 4.24.7 client sends for this call, captured byte
+    // for byte by box B at a live DC of this tree (and accepted unchanged by a
+    // Samba DC). Its offsets are the part that had to be believed over the IDL:
+    // two 0xaef1aef1 filler words before the GUID, the identifier's array
+    // header before its GUID, and the DOS-string name last. Reading the capture
+    // is the only proof that the layout followed is the peer's.
+    void theCapturedStockClientUpdateRefsIsReadAsWritten()
+    {
+        const QByteArray captured = QByteArray::fromHex(
+            "2dac41d28292d143b735df99722d8ce6"
+            "000000000100000001000000f1aef1ae"
+            "f1aef1ae443322116655887799aabbcc"
+            "ddeeff001c0000001400000060000000"
+            "00000000000000000000000000000000"
+            "00000000000000000000000000000000"
+            "00000000000000000000000000000000"
+            "13000000440043003d00630079006200"
+            "65007200640079006e0065002c004400"
+            "43003d006c0061006e0000003a000000"
+            "000000003a0000003131323233333434"
+            "2d353536362d373738382d393961612d"
+            "6262636364646565666630302e5f6d73"
+            "6463732e637962657264796e652e6c61"
+            "6e0000008ae3137102f4367103401000"
+            "00000000100000000300000000000400");
+        QCOMPARE(captured.size(), 256);
+
+        DrsServer server;
+        Samr::Config cyberdyne = config();
+        cyberdyne.baseDn = QStringLiteral("DC=cyberdyne,DC=lan");
+        server.setConfig(cyberdyne);
+        server.setObjectProvider([this]() { return fixture(); });
+
+        // Only the bind handle differs between connections, so the capture is
+        // replayed with this server's handle and nothing else changed.
+        const QByteArray handle = server.handleCall(0, bindRequest()).mid(64, 20);
+        QCOMPARE(readLe32(server.handleCall(4, handle + captured.mid(20)), 0), quint32(0));
+
+        QCOMPARE(server.replicaDestinations().size(), 1);
+        const ReplicaDestination destination = server.replicaDestinations().first();
+        QCOMPARE(destination.ncDn, QStringLiteral("DC=cyberdyne,DC=lan"));
+        QCOMPARE(destination.destDsa,
+                 QUuid::fromString(QStringLiteral("11223344-5566-7788-99aa-bbccddeeff00")));
+        QCOMPARE(destination.destDsaName,
+                 QStringLiteral("11223344-5566-7788-99aa-bbccddeeff00._msdcs.cyberdyne.lan"));
+        QCOMPARE(destination.options, quint32(0x1c));
     }
 
     // The repsTo value this tree keeps for a destination survives a restart:

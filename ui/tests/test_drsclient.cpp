@@ -797,9 +797,12 @@ private slots:
         };
 
         QCOMPARE(stub.left(20), handle);
-        QCOMPARE(word(20), 1u);          // level
-        QCOMPARE(word(24), 0x00020000u); // naming_context
-        QCOMPARE(word(28), 0x00020001u); // dest_dsa_dns_name
+        QCOMPARE(word(20), 1u); // level
+        // The three words a measured stock-client stub carries here: one, then
+        // two filler words where the struct's `[ref]` slots are.
+        QCOMPARE(word(24), 1u);
+        QCOMPARE(word(28), 0xaef1aef1u);
+        QCOMPARE(word(32), 0xaef1aef1u);
         QByteArray dsaBytes;
         dsaBytes.append(char(dsa.data1 & 0xff));
         dsaBytes.append(char((dsa.data1 >> 8) & 0xff));
@@ -810,18 +813,23 @@ private slots:
         dsaBytes.append(char(dsa.data3 & 0xff));
         dsaBytes.append(char((dsa.data3 >> 8) & 0xff));
         dsaBytes.append(QByteArray(reinterpret_cast<const char *>(dsa.data4), 8));
-        QCOMPARE(stub.mid(32, 16), dsaBytes);
-        QCOMPARE(word(48), 0x1cu);       // options
+        QCOMPARE(stub.mid(36, 16), dsaBytes);
+        QCOMPARE(word(52), 0x1cu); // options
 
-        const int body = 52;
-        QCOMPARE(stub.mid(body, 44), QByteArray(44, '\0')); // GUID and SID slot
+        // The naming context's identifier: the array's maximum count, the
+        // identifier's byte size, the SID length, the GUID and SID slot, the
+        // character count, then the characters.
+        const int body = 56;
         const quint32 dnUnits = quint32(ncDn.size() + 1);
-        QCOMPARE(word(body + 44), dnUnits);
-        const int dnEnd = body + 48 + int(dnUnits) * 2;
-        QCOMPARE(stub.mid(body + 48, int(dnUnits) * 2),
+        QCOMPARE(word(body), dnUnits);
+        QCOMPARE(word(body + 4), 2u * dnUnits + 56u);
+        QCOMPARE(word(body + 8), 0u);
+        QCOMPARE(stub.mid(body + 12, 44), QByteArray(44, '\0')); // GUID and SID slot
+        QCOMPARE(word(body + 56), dnUnits - 1);
+        QCOMPARE(stub.mid(body + 60, int(dnUnits) * 2),
                  Ndr::utf16le(ncDn + QChar(u'\0')));
 
-        const int nameAt = (dnEnd + 3) & ~3;
+        const int nameAt = (body + 60 + int(dnUnits) * 2 + 3) & ~3;
         const QByteArray nameBytes = dsaName.toLatin1() + '\0';
         QCOMPARE(word(nameAt), quint32(nameBytes.size()));
         QCOMPARE(word(nameAt + 4), 0u);
