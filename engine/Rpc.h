@@ -32,6 +32,13 @@ struct Interface {
     quint16 major = 0;
     quint16 minor = 0;
     QString name;    // for logs
+    // The lowest RPC_C_AUTHN_LEVEL the interface serves (MS-RPCE §2.2.3.5:
+    // 1 none, 2 connect, 3 call, 5 packet integrity, 6 packet privacy). A bind
+    // that completes below it is refused, so a session authenticated once at
+    // connect level cannot reach an interface that wants every call verified.
+    // 0 serves any level, which is how the interfaces that predate this field
+    // still behave.
+    quint8 minimumAuthLevel = 0;
 };
 
 // One accepted request. `stub` is the NDR payload that follows the request
@@ -287,6 +294,12 @@ private:
     // it, in an alter_context, so the verification is shared by both. On
     // success the session is marked authenticated; on failure it is closed.
     bool verifyAuthenticate(Client *client, const QByteArray &ntlmsspToken, quint8 level);
+    // Ends a session whose bind was refused. The teardown is queued rather than
+    // done here: disconnectFromHost() emits `disconnected` synchronously, and
+    // onDisconnected() frees the Client that handlePdu() still holds on its
+    // stack. A pipe has no socket of its own, and its calls are refused anyway
+    // because `active` never became true.
+    void hangUpAfterRefusedBind(Client *client);
     // Accepts the AP-REQ a bind carries and answers with the AP-REP. Returns the
     // auth_value for the bind_ack, empty when no Kerberos token was presented.
     QByteArray acceptKerberosBind(Client *client, const Verifier &verifier);

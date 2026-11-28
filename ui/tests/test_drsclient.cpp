@@ -987,6 +987,64 @@ private slots:
         peer.quit();
         QVERIFY(peer.wait(5000));
     }
+
+    // DRSUAPI is served only from a session that verifies every call. A client
+    // that authenticates at connect level (2) never gets a session: the bind
+    // that completes below the interface's floor is refused, which is what a
+    // Samba DC does with the same client. Level 5, what the stock drsuapi
+    // client asks for, stays served (anAuthenticatedPeerAnswersASealedSession
+    // is the level-6 half of that).
+    void aConnectLevelSessionIsRefused()
+    {
+        DrsServerThread peer([]() { return fixture(); }, config(),
+                             passwordAuthenticator(kDomain, kAccount, kPassword));
+        peer.start();
+        peer.waitUntilListening();
+        QVERIFY(peer.port() != 0);
+
+        DrsClient client;
+        client.setPeer(QStringLiteral("127.0.0.1"), peer.port());
+        client.setCredentials(kDomain, kAccount, kPassword);
+        client.setAuthLevel(2);
+        QString error;
+        QVERIFY2(client.connectToPeer(&error), qPrintable(error));
+        // The refusal lands on the AUTHENTICATE, so the bind itself may fail
+        // with the peer hanging up; either way no call is served.
+        const bool bound = client.bindInterface(&error);
+        QVERIFY(!bound || !client.isAuthenticated() || !client.dsBind(&error));
+        QVERIFY2(error.contains(QStringLiteral("closed"))
+                     || error.contains(QStringLiteral("faulted"))
+                     || error.contains(QStringLiteral("not bound")),
+                 qPrintable(error));
+        client.close();
+        peer.quit();
+        QVERIFY(peer.wait(5000));
+    }
+
+    // ...and the level the stock client asks for is still served: 5 is packet
+    // integrity, the stub travels signed rather than sealed, and the interface's
+    // floor sits below it.
+    void anIntegrityLevelSessionIsServed()
+    {
+        DrsServerThread peer([]() { return fixture(); }, config(),
+                             passwordAuthenticator(kDomain, kAccount, kPassword));
+        peer.start();
+        peer.waitUntilListening();
+        QVERIFY(peer.port() != 0);
+
+        DrsClient client;
+        client.setPeer(QStringLiteral("127.0.0.1"), peer.port());
+        client.setCredentials(kDomain, kAccount, kPassword);
+        client.setAuthLevel(5);
+        QString error;
+        QVERIFY2(client.connectToPeer(&error), qPrintable(error));
+        QVERIFY2(client.bindInterface(&error), qPrintable(error));
+        QVERIFY(client.isAuthenticated());
+        QVERIFY2(client.dsBind(&error), qPrintable(error));
+        client.close();
+        peer.quit();
+        QVERIFY(peer.wait(5000));
+    }
 };
 
 QTEST_MAIN(DrsClientTest)

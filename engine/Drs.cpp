@@ -2108,6 +2108,13 @@ Rpc::Interface interface()
     iface.major = 4;
     iface.minor = 0;
     iface.name = QStringLiteral("DRSUAPI");
+    // A connect-level DRSUAPI session is not served. Measured against Samba
+    // 4.24.7: its server refuses a client that authenticates at level 2, while
+    // its own drsuapi client asks for level 5 (packet integrity) and is served,
+    // so the floor is per-call integrity rather than privacy — demanding privacy
+    // would refuse the stock client. Every call this DC makes seals (DrsClient
+    // default level 6), so nothing of ours is below it either.
+    iface.minimumAuthLevel = 3;
     return iface;
 }
 

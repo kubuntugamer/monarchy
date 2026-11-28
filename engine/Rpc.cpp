@@ -990,6 +990,20 @@ QByteArray RpcServer::acceptKerberosBind(Client *client, const Verifier &verifie
         return {};
     }
 
+    // The same level floor the NTLMSSP path applies: a Kerberos context below
+    // it never becomes usable, so no call is served at a level the interface
+    // does not accept.
+    if (verifier.level < m_interface.minimumAuthLevel) {
+        client->security.rejected = true;
+        emit requestReceived(
+            QStringLiteral("%1 refused: %2 authenticated at level %3, below the level %4 "
+                           "this interface serves")
+                .arg(m_interface.name, context.user)
+                .arg(int(verifier.level))
+                .arg(int(m_interface.minimumAuthLevel)));
+        return {};
+    }
+
     client->security.type = verifier.type;
     client->security.level = verifier.level;
     client->security.contextId = verifier.contextId;
@@ -1064,6 +1078,14 @@ bool RpcServer::verifyKerberosRequest(Client *client, const Verifier &verifier,
     return true;
 }
 
+void RpcServer::hangUpAfterRefusedBind(Client *client)
+{
+    if (QTcpSocket *socket = client->socket) {
+        QMetaObject::invokeMethod(
+            socket, [socket]() { socket->disconnectFromHost(); }, Qt::QueuedConnection);
+    }
+}
+
 bool RpcServer::verifyAuthenticate(Client *client, const QByteArray &ntlmsspToken, quint8 level)
 {
     Ntlm::Authenticate authenticate;
@@ -1078,6 +1100,23 @@ bool RpcServer::verifyAuthenticate(Client *client, const QByteArray &ntlmsspToke
     request.lmResponse = authenticate.lmResponse;
     request.flags = authenticate.flags;
 
+    // An interface may serve nothing below a level, and the level is only known
+    // once the AUTHENTICATE declares it: a DRSUAPI context that authenticates at
+    // connect level and signs no call is refused here rather than served, which
+    // is what a Samba DC does with the same bind.
+    if (level < m_interface.minimumAuthLevel) {
+        client->security.rejected = true;
+        client->security.challenge.clear();
+        emit requestReceived(
+            QStringLiteral("%1 refused: %2 authenticated at level %3, below the level %4 "
+                           "this interface serves")
+                .arg(m_interface.name, authenticate.user)
+                .arg(level)
+                .arg(m_interface.minimumAuthLevel));
+        hangUpAfterRefusedBind(client);
+        return false;
+    }
+
     Ntlm::SessionKeys keys;
     if (!m_authenticator(request, &keys)) {
         // A failed AUTHENTICATE ends the session: serving the calls that follow
@@ -1086,16 +1125,7 @@ bool RpcServer::verifyAuthenticate(Client *client, const QByteArray &ntlmsspToke
         client->security.challenge.clear();
         emit requestReceived(QStringLiteral("%1 authentication failed for %2")
                                  .arg(m_interface.name, authenticate.user));
-        // The teardown is queued rather than done here. disconnectFromHost()
-        // emits `disconnected` synchronously, onDisconnected() frees this Client
-        // in response, and handlePdu() is still holding it on its stack — it
-        // would answer the rejected bind through freed memory. A pipe has no
-        // socket of its own (the SMB2 session carries it), and its calls are
-        // refused anyway because `active` never became true.
-        if (QTcpSocket *socket = client->socket) {
-            QMetaObject::invokeMethod(
-                socket, [socket]() { socket->disconnectFromHost(); }, Qt::QueuedConnection);
-        }
+        hangUpAfterRefusedBind(client);
         return false;
     }
 
