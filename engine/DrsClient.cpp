@@ -4,6 +4,7 @@
 #include "DrsClient.h"
 
 #include <QDateTime>
+#include <QSet>
 #include <QTimeZone>
 #include <QDeadlineTimer>
 #include <QTcpSocket>
@@ -189,17 +190,29 @@ QString fromUtf16(const QByteArray &bytes)
     return text;
 }
 
-QString fileTimeToIso(const QByteArray &bytes)
+// A replicated time (oMSyntax 24) does not travel as a FILETIME: a stock DC
+// writes it as seconds since 1601-01-01, eight bytes. Measured on Samba 4.24.7:
+// CN=Ellen Ripley's whenCreated 2026-11-29T16:31:09Z arrives as
+// 0x00000003211CE44D = 13440443469, which is that second count exactly. Read
+// as 100-ns ticks it lands in 1601, which is what this DC used to serve.
+QString drsTimeToIso(const QByteArray &bytes)
 {
     if (bytes.size() != 8)
         return QString();
-    // FILETIME counts 100 ns ticks from 1601-01-01; the epoch difference is
-    // the constant Windows and Samba both use.
-    const quint64 ticks = readLe64(bytes, 0);
-    if (ticks == 0)
+    const quint64 seconds = readLe64(bytes, 0);
+    if (seconds == 0)
         return QString();
-    const qint64 msecs = qint64(ticks / 10000u) - Q_INT64_C(11644473600000);
+    const qint64 msecs = qint64(seconds) * 1000 - Q_INT64_C(11644473600000);
     return QDateTime::fromMSecsSinceEpoch(msecs, QTimeZone::UTC).toString(Qt::ISODate);
+}
+
+QByteArray isoToDrsTime(const QDateTime &time)
+{
+    QByteArray bytes;
+    const quint64 seconds = quint64(time.toSecsSinceEpoch() + 11644473600LL);
+    for (int i = 0; i < 8; ++i)
+        bytes.append(char((seconds >> (8 * i)) & 0xff));
+    return bytes;
 }
 
 // One DSNAME as the reply defers it: the conformant character count precedes
@@ -223,15 +236,45 @@ bool walkDsName(Ndr::Reader *reader, QString *dn)
     return true;
 }
 
+// A DN-syntax value is a DSNAME body, not a character string. Two shapes
+// travel, and both are measured on Samba 4.24.7:
+//
+//   * the deferred one the chain's pNC uses — conformant character count, then
+//     structLen, SidLen, GUID, the 28-byte SID slot, NameLen, characters;
+//   * the one a plain attribute value uses — its own total byte length first,
+//     then SidLen, GUID, the slot, NameLen, characters, with no character
+//     count. A pulled user's objectCategory is 158 bytes opening
+//     `9e000000 00000000`, which is this shape and not the other.
+//
+// Reading only the first shape left objectCategory as mojibake, so this accepts
+// either and trusts the one that yields a DN.
+QString plainDsNameValueToDn(const QByteArray &bytes)
+{
+    Ndr::Reader reader(bytes);
+    quint32 total = 0;
+    quint32 sidLen = 0;
+    quint32 nameLen = 0;
+    if (!reader.u32(&total) || !reader.u32(&sidLen) || !reader.skip(16)
+        || !reader.skip(28) || !reader.u32(&nameLen))
+        return QString();
+    if (total != quint32(bytes.size()) || nameLen > 4096)
+        return QString();
+    QByteArray chars;
+    if (!reader.bytes(int(nameLen + 1) * 2, &chars))
+        return QString();
+    return fromUtf16(chars);
+}
+
 // A member value is a DSNAME body, not a character string: a group's member
 // list carries distinguished names the same way the request's pNC does.
 QString dsNameValueToDn(const QByteArray &bytes)
 {
     Ndr::Reader reader(bytes);
     QString dn;
-    if (!walkDsName(&reader, &dn))
-        return QString();
-    return dn;
+    if (walkDsName(&reader, &dn) && dn.contains(QLatin1Char('=')))
+        return dn;
+    const QString plain = plainDsNameValueToDn(bytes);
+    return plain.contains(QLatin1Char('=')) ? plain : QString();
 }
 
 // One REPLENTINFLIST element: its DN and the attribute values it carries.
@@ -379,8 +422,13 @@ QString valueText(quint32 attid, const QByteArray &bytes)
         return bytes.size() == 4 ? QString::number(readLe32(bytes, 0)) : QString();
     case 65: // LARGE_INTEGER: eight bytes (pwdLastSet, lastLogonTimestamp)
         return bytes.size() == 8 ? QString::number(readLe64(bytes, 0)) : QString();
-    case 24: // UTC time, carried as a FILETIME
-        return fileTimeToIso(bytes);
+    case 24: // time: seconds since 1601, not 100-ns ticks
+        return drsTimeToIso(bytes);
+    case 127: // DN: a DSNAME blob, the same shape member travels in
+    {
+        const QString dn = dsNameValueToDn(bytes);
+        return dn.isEmpty() ? fromUtf16(bytes) : dn;
+    }
     case 4:  // octet string with no better form: hex, not a misread string
         return QString::fromLatin1(bytes.toHex());
     default:
@@ -489,6 +537,17 @@ DirectoryObject toDirectoryObject(const ChainEntry &entry, QSet<quint32> *unname
             continue;
         }
         const QString attribute = attributeName(attid);
+        // Password material is replication's own business and this store cannot
+        // use or re-derive it: a pulled account keeps the password it already
+        // had. Everything else the schema names is kept.
+        static const QSet<QString> kSecrets = {
+            QStringLiteral("unicodepwd"),
+            QStringLiteral("supplementalcredentials"),
+            QStringLiteral("ntpwdhistory"),
+            QStringLiteral("dbcspwd"),
+        };
+        if (kSecrets.contains(attribute.toLower()))
+            continue;
         // A replicated attribute can carry several values (proxyAddresses,
         // otherTelephone, ...). The store keeps multi-valued attributes as
         // ';'-joined lists, the same way objectClass is kept, so a pulled

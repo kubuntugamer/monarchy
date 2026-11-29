@@ -291,6 +291,25 @@ QByteArray dsNameBytes(const QString &dn, const QUuid &guid, const QString &sidT
     return out;
 }
 
+// The DSNAME shape an attribute *value* carries, which is not the deferred
+// shape above: its own total byte length first, then SidLen, the GUID, the
+// 28-byte SID slot, NameLen and the characters with their terminator, and no
+// character count. Measured on a pulled user's objectCategory — 158 bytes
+// opening `9e000000 00000000` — where the deferred shape is what the chain's
+// pNC uses.
+QByteArray attributeDsNameBytes(const QString &dn, const QUuid &guid)
+{
+    const QByteArray chars = Ndr::utf16le(dn + QLatin1Char('\0'));
+    QByteArray out;
+    putLe32(out, quint32(4 + 4 + 16 + 28 + 4 + chars.size()));
+    putLe32(out, 0u); // SidLen: an attribute value names a DN, not a SID
+    out.append(guidBytes(guid));
+    out.append(QByteArray(28, '\0'));
+    putLe32(out, quint32(dn.size()));
+    out.append(chars);
+    return out;
+}
+
 // The class chain a partner reads objectClass as (MS-ADTS 3.1.1.3), most
 // general first. One word is not what a DC serves, and the class a partner
 // types the object by is the most specific entry: a computer that arrives as
@@ -336,21 +355,111 @@ QStringList classChain(const DirectoryObject &object)
     return {type};
 }
 
+// The store's text for one attribute, back into the bytes its syntax gives it:
+// the reverse of the reader's valueText(), and the reason a pulled user can be
+// served as the user it was. A syntax with no form here is not guessed at — the
+// attribute is left out rather than sent as a string a partner would misread.
+QList<QByteArray> encodeAttributeValues(quint32 attid, const QString &text)
+{
+    QList<QByteArray> out;
+    if (attid == kAttidObjectGuid) {
+        const QUuid guid(text);
+        if (!guid.isNull())
+            out.append(guidBytes(guid));
+        return out;
+    }
+    if (attid == kAttidObjectSid) {
+        if (!text.isEmpty())
+            out.append(Ndr::sidFromString(text));
+        return out;
+    }
+
+    const quint8 syntax = Drs::attributeSyntaxForId(attid);
+    if (syntax == 0)
+        return out;
+    // The store keeps multi-valued attributes ';'-joined, the same convention
+    // the reader writes and objectClass already uses.
+    const QStringList parts = text.split(QLatin1Char(';'));
+    for (const QString &part : parts) {
+        if (part.isEmpty())
+            continue;
+        switch (syntax) {
+        case 1: // BOOLEAN
+            out.append(QByteArray(1, part.compare(QLatin1String("TRUE"),
+                                                 Qt::CaseInsensitive) == 0
+                                     ? '\x01'
+                                     : '\0'));
+            break;
+        case 2:  // INTEGER
+        case 10: // ENUMERATED
+        {
+            bool ok = false;
+            const quint32 value = part.toUInt(&ok);
+            if (!ok)
+                return {};
+            QByteArray bytes;
+            putLe32(bytes, value);
+            out.append(bytes);
+            break;
+        }
+        case 65: // LARGE_INTEGER
+        {
+            bool ok = false;
+            const quint64 value = part.toULongLong(&ok);
+            if (!ok)
+                return {};
+            QByteArray bytes;
+            putLe64(bytes, value);
+            out.append(bytes);
+            break;
+        }
+        case 24: // time: seconds since 1601, not 100-ns ticks (measured)
+        {
+            const QDateTime time = QDateTime::fromString(part, Qt::ISODate);
+            if (!time.isValid())
+                return {};
+            QByteArray bytes;
+            putLe64(bytes, quint64(time.toSecsSinceEpoch() + 11644473600LL));
+            out.append(bytes);
+            break;
+        }
+        case 4: // octet string kept as hex
+        {
+            const QByteArray bytes = QByteArray::fromHex(part.toLatin1());
+            if (bytes.isEmpty())
+                continue;
+            out.append(bytes);
+            break;
+        }
+        case 127: // DN: a DSNAME attribute value, not a character string
+            out.append(attributeDsNameBytes(part, objectGuidFor(part)));
+            break;
+        default:
+            out.append(Ndr::utf16le(part));
+            break;
+        }
+    }
+    return out;
+}
+
 // Attribute values served for one object, aligned to the canonical attids.
 // Password material (unicodePwd, supplementalCredentials) is deliberately not
 // served: this DC offers replication-level conformance, not secret export.
 QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
 {
     QList<AttrValue> attrs;
+    QSet<quint32> emitted;
     const QString sidText = object.attributes.value(QStringLiteral("objectSid"));
-    const auto add = [&attrs](quint32 attid, QList<QByteArray> values) {
+    const auto add = [&attrs, &emitted](quint32 attid, QList<QByteArray> values) {
         QList<QByteArray> present;
         for (const QByteArray &value : values) {
             if (!value.isEmpty())
                 present.append(value);
         }
-        if (!present.isEmpty())
+        if (!present.isEmpty()) {
             attrs.append(AttrValue{attid, present});
+            emitted.insert(attid);
+        }
     };
 
     const QString sam = object.attributes.value(QStringLiteral("sAMAccountName"));
@@ -377,7 +486,7 @@ QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
     if (!object.members.isEmpty()) {
         QList<QByteArray> members;
         for (const QString &memberDn : object.members)
-            members.append(dsNameBytes(memberDn, objectGuidFor(memberDn), QString()));
+            members.append(attributeDsNameBytes(memberDn, objectGuidFor(memberDn)));
         add(kAttidMember, members);
     }
     // A tombstone is told apart by isDeleted alone: the store has already
@@ -389,10 +498,9 @@ QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
         QDateTime::fromString(object.attributes.value(QStringLiteral("whenChanged")),
                               Qt::ISODate);
     if (changed.isValid()) {
-        QByteArray fileTime; // 100-ns ticks since 1601-01-01
-        putLe64(fileTime,
-                quint64((changed.toSecsSinceEpoch() + 11644473600LL) * 10000000LL));
-        add(kAttidWhenChanged, {fileTime});
+        QByteArray drsTime; // seconds since 1601-01-01, the unit a stock DC uses
+        putLe64(drsTime, quint64(changed.toSecsSinceEpoch() + 11644473600LL));
+        add(kAttidWhenChanged, {drsTime});
     }
     // objectClass is the one replicated attribute whose values are not strings:
     // each is a drsuapi_DsObjectClassId, four bytes little-endian. A stock DC
@@ -416,6 +524,38 @@ QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
     add(kAttidObjectGuid, {guidBytes(storedGuid.isNull() ? guid : storedGuid)});
     add(kAttidInstanceType,
         {QByteArray::fromHex("04000000")}); // placeholder: instanceType = 4
+
+    // Everything else the store holds, named by the same table the reader names
+    // attributes with. Without this a pull from this DC carried fifteen
+    // attributes and a pull from a stock DC carried 190 — the store knew a
+    // user's mail and its partner never heard it. Attributes named above are
+    // written explicitly (their encodings are not the syntax's), store-internal
+    // keys and secrets are never replicated, and a name this side cannot reduce
+    // to an ATTID is left out rather than sent under a guessed type.
+    static const QSet<QString> kNotReplicated = {
+        QStringLiteral("objectclass"), QStringLiteral("member"),
+        QStringLiteral("memberof"), QStringLiteral("distinguishedname"),
+        QStringLiteral("name"), QStringLiteral("cn"),
+        QStringLiteral("objectguid"), QStringLiteral("objectsid"),
+        QStringLiteral("samaccountname"), QStringLiteral("userprincipalname"),
+        QStringLiteral("useraccountcontrol"), QStringLiteral("description"),
+        QStringLiteral("isdeleted"), QStringLiteral("whenchanged"),
+        QStringLiteral("instancetype"),
+        // Password material and this store's own bookkeeping.
+        QStringLiteral("unicodepwd"), QStringLiteral("supplementalcredentials"),
+        QStringLiteral("nthash"), QStringLiteral("userpasswordhash"),
+        QStringLiteral("userpasswordsalt"), QStringLiteral("passwordscheme"),
+        QStringLiteral("userpasswordhistory"),
+    };
+    for (auto it = object.attributes.cbegin(); it != object.attributes.cend(); ++it) {
+        if (it.value().isEmpty()
+            || kNotReplicated.contains(it.key().toLower()))
+            continue;
+        const quint32 attid = Drs::attributeIdForName(it.key());
+        if (attid == 0 || emitted.contains(attid))
+            continue;
+        add(attid, encodeAttributeValues(attid, it.value()));
+    }
     return attrs;
 }
 
