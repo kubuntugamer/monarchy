@@ -809,6 +809,113 @@ private slots:
                                                  &moreData, &werr));
     }
 
+    // Measured on a stock 4.24.7 DC: its schema serves isDeleted under
+    // 1.2.840.113556.1.2.48, which is ATTID 0x00020030, and a pull carries the
+    // tombstone flag under exactly that id. 1.2.840.113556.1.4.3 — the id this
+    // client used to name isDeleted — is replPropertyMetaData, so the flag was
+    // read from an attribute that does not carry it while the real one was
+    // dropped, and a partner was told the value belonged to the wrong name.
+    void aTombstoneFlagIsReadUnderIsDeletedAndNotUnderReplPropertyMetaData()
+    {
+        QByteArray stub;
+        appendU32(stub, 6); // pdwOutVersion
+        appendU32(stub, 6); // union tag: DRS_MSG_GETCHGREPLY_V6
+        stub.append(QByteArray(32, '\0')); // uuidDsaObjSrc, uuidInvocIdSrc
+        appendU32(stub, 0x00020000u);      // pNC: present
+        while (stub.size() % 8 != 0)
+            stub.append('\0');
+        for (int i = 0; i < 6; ++i) // usnvecFrom, then usnTo
+            stub.append(QByteArray(8, '\0'));
+        appendU32(stub, 0x00020004u); // pUpToDateVecSrc
+        appendU32(stub, 0);           // PrefixTableSrc.PrefixCount
+        appendU32(stub, 0);           // pPrefixEntry: none
+        appendU32(stub, 0);           // ulExtendedRet
+        appendU32(stub, 1);           // cNumObjects
+        appendU32(stub, 0);           // cNumBytes
+        appendU32(stub, 0x00020020u); // pObjects
+        appendU32(stub, 0);           // fMoreData
+        appendU32(stub, 1);           // nc_object_count
+        appendU32(stub, 0);           // nc_linked_attributes_count
+        appendU32(stub, 0);           // linked_attributes_count
+        appendU32(stub, 0);           // linked_attributes: none
+        appendU32(stub, 0);           // drs_error
+        appendDsName(stub, kBaseDn);
+
+        appendU32(stub, 1); // the vector's conformant count
+        while (stub.size() % 8 != 0)
+            stub.append('\0');
+        appendU32(stub, 2); // dwVersion
+        appendU32(stub, 0); // dwReserved1
+        appendU32(stub, 1); // cNumCursors
+        appendU32(stub, 0); // dwReserved2
+        stub.append(QByteArray(16, '\0')); // uuidSourceDsaInvocationID
+        stub.append(QByteArray(8, '\0'));  // usnHighPropUpdate
+        stub.append(QByteArray(8, '\0'));  // timeLastSyncSuccess
+        appendU32(stub, 0);                // the prefix table's own count
+
+        appendU32(stub, 0);           // pNextEntInf: the last element
+        appendU32(stub, 0x00020040u); // pName
+        appendU32(stub, 1);           // ulFlags: ENTINF_FROM_MASTER
+        appendU32(stub, 3);           // AttrBlock.attrCount
+        appendU32(stub, 0x00020044u); // pAttr
+        appendU32(stub, 1);           // fIsNCPrefix
+        appendU32(stub, 0);           // pParentGuid: none
+        appendU32(stub, 0);           // pMetaDataExt: none
+        appendDsName(stub, kBaseDn);
+
+        const QByteArray cn = Ndr::utf16le(kBaseDn);
+        // The deferred array's count, then the three entries: the tombstone
+        // flag, the same value under the id that used to be called isDeleted,
+        // and a plain name to prove the chain still reads.
+        appendU32(stub, 3);
+        appendU32(stub, 0x00020030u); // isDeleted: BOOLEAN
+        appendU32(stub, 1);
+        appendU32(stub, 0x00020060u); // pAVal
+        appendU32(stub, 0x00090003u); // replPropertyMetaData
+        appendU32(stub, 1);
+        appendU32(stub, 0x00020070u); // pAVal
+        appendU32(stub, 0x00000003u); // cn
+        appendU32(stub, 1);
+        appendU32(stub, 0x00020080u); // pAVal
+
+        appendU32(stub, 1);           // ATTRVAL_ARRAY.max_count
+        appendU32(stub, 1);           // the flag is one byte
+        appendU32(stub, 0x00020064u); // pVal
+        appendU32(stub, 1);           // PBYTE_ARRAY.max_count
+        stub.append('\x01');
+        while (stub.size() % 4 != 0)
+            stub.append('\0');
+        appendU32(stub, 1);           // the second array
+        appendU32(stub, 4);
+        appendU32(stub, 0x00020074u);
+        appendU32(stub, 4);           // four bytes of metadata placeholder
+        stub.append("meta");
+        appendU32(stub, 1); // the third array
+        appendU32(stub, quint32(cn.size()));
+        appendU32(stub, 0x00020084u);
+        appendU32(stub, quint32(cn.size()));
+        stub.append(cn);
+        while (stub.size() % 4 != 0)
+            stub.append('\0');
+
+        QList<DirectoryObject> objects;
+        quint64 usnHigh = 0;
+        bool moreData = true;
+        quint32 werr = 1;
+        QSet<quint32> unnamed;
+        QVERIFY(DrsWire::parseGetNCChangesReply(stub, &objects, &usnHigh, &moreData, &werr,
+                                                &unnamed));
+        QCOMPARE(objects.size(), 1);
+        QCOMPARE(objects.at(0).attributes.value(QStringLiteral("isDeleted")),
+                 QStringLiteral("TRUE"));
+        QCOMPARE(objects.at(0).attributes.value(QStringLiteral("cn")), kBaseDn);
+        // Nothing is filed under isDeleted twice, and the id that means
+        // replPropertyMetaData is one this client cannot name rather than one
+        // it misnames.
+        QVERIFY(unnamed.contains(0x00090003u));
+        QVERIFY(!unnamed.contains(0x00020030u));
+    }
+
     // pMetaDataExt: every chain element carries one body behind its parent
     // GUID, and node 0 — the NC head — has no parent GUID body to skip, so its
     // metadata follows its attribute block directly. Each body is a count, the

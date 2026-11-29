@@ -161,7 +161,10 @@ constexpr quint32 kAttidUserAccountControl = 0x00090008u; // 1.2.840.113556.1.4.
 constexpr quint32 kAttidObjectSid = 0x00090092u;          // 1.2.840.113556.1.4.146
 constexpr quint32 kAttidSamAccountName = 0x000900DDu;     // 1.2.840.113556.1.4.221
 constexpr quint32 kAttidUserPrincipalName = 0x00090290u;  // 1.2.840.113556.1.4.656
-constexpr quint32 kAttidIsDeleted = 0x00090003u;          // 1.2.840.113556.1.4.3
+// 1.2.840.113556.1.2.48. Serving the flag under 1.2.840.113556.1.4.3 told a
+// partner the value belonged to replPropertyMetaData, which is not what it
+// read back as, and the partner's tombstone was not a tombstone.
+constexpr quint32 kAttidIsDeleted = 0x00020030u;
 constexpr quint32 kAttidWhenChanged = 0x00020003u;        // 1.2.840.113556.1.2.3
 constexpr quint32 kAttidReply = kAttidSamAccountName;     // placeholder, unused
 

@@ -1072,8 +1072,12 @@ private slots:
                 tomb = &entry;
         }
         QVERIFY(tomb != nullptr);
-        // isDeleted: BOOLEAN, one byte, TRUE.
-        QCOMPARE(tomb->firstValue.value(0x00090003u), QByteArray(1, '\x01'));
+        // isDeleted: 1.2.840.113556.1.2.48, BOOLEAN, one byte, TRUE. The id
+        // this used to be pinned to, 1.2.840.113556.1.4.3, is
+        // replPropertyMetaData on a stock DC, so a partner read the flag as
+        // somebody else's attribute.
+        QCOMPARE(tomb->firstValue.value(0x00020030u), QByteArray(1, '\x01'));
+        QVERIFY(!tomb->firstValue.contains(0x00090003u));
         // whenChanged: FILETIME, eight bytes, so a partner can ageing it.
         QCOMPARE(tomb->firstValue.value(0x00020003u).size(), 8);
         // The stripped account attributes stay stripped, the GUID survives.

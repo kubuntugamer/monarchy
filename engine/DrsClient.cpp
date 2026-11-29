@@ -46,7 +46,12 @@ constexpr quint32 kAttidInstanceType = 0x00020001u;
 constexpr quint32 kAttidWhenCreated = 0x00020002u;
 constexpr quint32 kAttidName = 0x00090001u;
 constexpr quint32 kAttidObjectGuid = 0x00090002u;
-constexpr quint32 kAttidIsDeleted = 0x00090003u;
+// isDeleted is 1.2.840.113556.1.2.48, not 1.2.840.113556.1.4.3: the latter is
+// replPropertyMetaData, so reading the flag from it named every tombstone
+// after the wrong attribute. Measured on a stock 4.24.7 DC, whose schema
+// serves isDeleted under attributeID 1.2.840.113556.1.2.48 and whose pull
+// carries exactly that ATTID.
+constexpr quint32 kAttidIsDeleted = 0x00020030u;
 constexpr quint32 kAttidUserAccountControl = 0x00090008u;
 constexpr quint32 kAttidObjectSid = 0x00090092u;
 constexpr quint32 kAttidSamAccountName = 0x000900DDu;
