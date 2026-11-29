@@ -550,7 +550,11 @@ bool lookupEndpoint(const QString &host, quint16 epmPort, const QByteArray &ifac
     }
 
     QByteArray stub;
-    putLe32(stub, 0); // inquiry_type: ept_tower
+    // RPC_C_EP_MATCH_BY_IF, not RPC_C_EP_ALL_ELTS: at 0 a stock epmapper
+    // ignores the interface id and returns the first entries of its own
+    // namespace, which is how a Samba mapper answered with the dns and browser
+    // pipes and never with DRSUAPI.
+    putLe32(stub, 1); // inquiry_type
     putLe32(stub, 0); // object: null referent
     // The interface is a `[in,ptr]` argument, so its referent sits in the
     // fixed part and the id follows it. This word was missing, which put every

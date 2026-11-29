@@ -694,7 +694,8 @@ private slots:
         // Samba mapper answered with `Pull bytes 4` and a reset.
         const QByteArray lookup = peer.epmLookupStub();
         QCOMPARE(lookup.size(), 60);
-        QCOMPARE(readU32(lookup.mid(0, 4)), 0u); // inquiry
+        // MATCH_BY_IF: a stock epmapper only consults the interface id at 1.
+        QCOMPARE(readU32(lookup.mid(0, 4)), 1u); // inquiry
         QCOMPARE(readU32(lookup.mid(4, 4)), 0u); // object: absent
         QVERIFY(readU32(lookup.mid(8, 4)) != 0); // interface referent: present
         QCOMPARE(lookup.mid(12, 16), Drs::interface().uuid);
