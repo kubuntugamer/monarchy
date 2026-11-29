@@ -1383,6 +1383,18 @@ bool DcService::start(const QString &dcDir)
                                       "from %2 instead.")
                                        .arg(name, fallback));
             });
+    // The partitions a source publishes beyond the ones configured here are
+    // only learnable from its root DSE. A read that fails would otherwise
+    // leave the cycle line naming fewer partitions than the source has, with
+    // nothing to say why.
+    connect(m_replicationAgent, &ReplicationAgent::sourceNamingContextsUnread, this,
+            [this](const QString &host, quint16 port, const QString &error) {
+                emit statusMessage(tr("Replication source %1:%2 root DSE unreadable (%3); "
+                                      "replicating only the configured naming contexts.")
+                                       .arg(host)
+                                       .arg(port)
+                                       .arg(error));
+            });
 
     connect(m_drsServer, &DrsServer::replicaSourceAdded, this,
             [this, parseAddress, configuredPortFor](const QString &address, const QString &) {

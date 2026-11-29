@@ -104,6 +104,10 @@ signals:
     // The source stopped resolving and the pull is following the fallback
     // address instead. Emitted once per address, not once per cycle.
     void sourceUnresolved(const QString &name, const QString &fallback);
+    // The source's root DSE was not readable, so the pull covers only the
+    // partitions configured here. Emitted once, when the read is tried.
+    void sourceNamingContextsUnread(const QString &host, quint16 port,
+                                    const QString &error);
     void pulled(const QString &summary);
     void registered(const QString &summary);
     void registrationFailed(const QString &detail);

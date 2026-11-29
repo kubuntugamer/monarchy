@@ -189,17 +189,27 @@ int ReplicationAgent::pullOnce(QString *error)
     // A stock DC publishes more partitions than this tree starts with — its DNS
     // application partitions, which the local root DSE cannot name. Ask the
     // source's root DSE once, best effort: a source that does not answer over
-    // LDAP leaves the configured list alone rather than failing the pull.
+    // LDAP leaves the configured list alone rather than failing the pull — and
+    // says so, because a pull that silently covers three partitions where the
+    // source publishes five looks exactly like a source that has three.
     if (!m_askedNamingContexts) {
         m_askedNamingContexts = true;
         QStringList published = m_ncs;
         const QString suffix = m_ncs.value(0);
+        QString rootDseError;
         if (!suffix.isEmpty()
-            && DrsWire::fetchRootDseNamingContexts(host, m_ldapPort, suffix, &published)) {
+            && DrsWire::fetchRootDseNamingContexts(host, m_ldapPort, suffix, &published,
+                                                  &rootDseError)) {
             for (const QString &dn : published) {
                 if (!m_ncs.contains(dn, Qt::CaseInsensitive))
                     m_ncs.append(dn);
             }
+        } else if (!suffix.isEmpty()) {
+            emit sourceNamingContextsUnread(
+                host, m_ldapPort,
+                rootDseError.isEmpty()
+                    ? QStringLiteral("the root DSE named no naming context")
+                    : rootDseError);
         }
     }
 
