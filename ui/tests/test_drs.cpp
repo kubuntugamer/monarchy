@@ -1047,7 +1047,7 @@ private slots:
         // The prefix table, then the OID bodies, before the chain begins.
         quint32 prefixCount = 0;
         QVERIFY(reader.u32(&prefixCount));
-        QCOMPARE(prefixCount, quint32(19));
+        QCOMPARE(prefixCount, quint32(41));
         QVector<quint32> lengths;
         for (quint32 i = 0; i < prefixCount; ++i) {
             quint32 ndx = 0, length = 0, elementsRef = 0;
@@ -1125,7 +1125,7 @@ private slots:
         QCOMPARE(readLe64(reply, 56), quint64(0));
         QCOMPARE(readLe64(reply, 64), quint64(0));
         QVERIFY(readLe32(reply, 96) != 0);        // pUpToDateVecSrc referent
-        QCOMPARE(readLe32(reply, 100), quint32(19)); // PrefixTableSrc.PrefixCount
+        QCOMPARE(readLe32(reply, 100), quint32(41)); // PrefixTableSrc.PrefixCount
         QVERIFY(readLe32(reply, 104) != 0);        // pPrefixEntry referent
         QCOMPARE(readLe32(reply, 108), quint32(0)); // ulExtendedRet: no extended op
         QCOMPARE(readLe32(reply, 112), quint32(2)); // cNumObjects
@@ -1160,22 +1160,30 @@ private slots:
         QVERIFY(reader.u64(&lastSync));
         QVERIFY(usnHigh > 0);
 
-        // The prefix table: 19 interleaved entries, then the OID bodies.
+        // The prefix table: 41 interleaved entries, then the OID bodies. The
+        // map a stock DC publishes carries the nine ids between 0x0B and 0x12
+        // (an OID that continues past a mandatory prefix) and 0x1B..0x28, which
+        // is what makes ids like 0x0023000A and 0x00150003 reduce at all.
         quint32 prefixCount = 0;
         QVERIFY(reader.u32(&prefixCount));
-        QCOMPARE(prefixCount, quint32(19));
+        QCOMPARE(prefixCount, quint32(41));
         QVector<quint32> lengths;
-        static const quint32 kExpectedNdx[19] = {
+        static const quint32 kExpectedNdx[41] = {
             0x00000000u, 0x00000001u, 0x00000002u, 0x00000003u, 0x00000004u,
             0x00000005u, 0x00000006u, 0x00000007u, 0x00000008u, 0x00000009u,
-            0x0000000au, 0x00000013u, 0x00000014u, 0x00000015u, 0x00000016u,
-            0x00000017u, 0x00000018u, 0x00000019u, 0x0000001au };
-        for (int i = 0; i < 19; ++i) {
+            0x0000000au, 0x0000000bu, 0x0000000cu, 0x0000000du, 0x0000000eu,
+            0x0000000fu, 0x00000010u, 0x00000011u, 0x00000012u, 0x00000013u,
+            0x00000014u, 0x00000015u, 0x00000016u, 0x00000017u, 0x00000018u,
+            0x00000019u, 0x0000001au, 0x0000001bu, 0x0000001cu, 0x0000001du,
+            0x0000001eu, 0x0000001fu, 0x00000020u, 0x00000021u, 0x00000022u,
+            0x00000023u, 0x00000024u, 0x00000025u, 0x00000026u, 0x00000027u,
+            0x00000028u };
+        for (int i = 0; i < 41; ++i) {
             quint32 ndx = 0, length = 0, elementsRef = 0;
             QVERIFY(reader.u32(&ndx));
             QVERIFY(reader.u32(&length));
             QVERIFY(reader.u32(&elementsRef));
-            QCOMPARE(ndx, kExpectedNdx[i]); // the canonical MS-DRSR 5.12.2 map
+            QCOMPARE(ndx, kExpectedNdx[i]); // the prefix map a stock DC serves
             QVERIFY(elementsRef != 0);
             lengths.append(length);
         }

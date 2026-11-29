@@ -36,8 +36,8 @@ constexpr quint32 kDrsUpdateAll = kDrsUpdateFlags | kDrsUpdateAddress | kDrsUpda
 constexpr quint32 kExtRetNone = 0x00000000u;
 constexpr quint32 kExtRetSuccess = 0x00000001u;
 constexpr quint32 kExopReplObj = 0x00000006u; // EXOP_REPL_OBJ
-// PrefixTableSrc.PrefixCount: 19 entries, the canonical prefix map below.
-constexpr quint32 kPrefixEntryCount = 0x00000013u;
+// PrefixTableSrc.PrefixCount: 41 entries, the prefix map prefixEntries() serves.
+constexpr quint32 kPrefixEntryCount = 0x00000029u;
 // cMaxObjects when a partner asks for no limit: the cycle is cut here instead.
 constexpr quint32 kDefaultBatchCap = 1000u;
 
@@ -535,8 +535,14 @@ Node uptodatenessV1Node(const QUuid &invocationId, quint64 usn)
     return vector;
 }
 
-// The canonical 19-entry MS-DRSR 5.12.2 prefix map. Entry id is the ATTID
-// high word; the bytes are the partial binary OID of the prefix OID.
+// The prefix map a stock DC publishes on its schema container: 41 entries, not
+// the 19 MS-DRSR 5.12.2 makes mandatory. Entry id is the ATTID high word; the
+// bytes are the partial binary OID of the prefix OID. The extra entries are
+// what ids like 0x0023000A (msDFSR-ReplicationGroupType) and 0x00150003 (mail)
+// reduce through; without them those attributes arrive unnamed. Measured from
+// the schema container's prefixMap blob (BDSD, version 0, count, 12-byte
+// descriptors, then the DER OIDs) on a stock Samba 4.24.7, whose own DsBind
+// serves the same map.
 QList<QPair<quint32, QByteArray>> prefixEntries()
 {
     static const struct { quint32 id; const char *prefix; } kTable[] = {
@@ -551,6 +557,14 @@ QList<QPair<quint32, QByteArray>> prefixEntries()
         {0x00000008u, "2.5.5"},
         {0x00000009u, "1.2.840.113556.1.4"},
         {0x0000000Au, "1.2.840.113556.1.5"},
+        {0x0000000Bu, "1.2.840.113556.1.4.260"},
+        {0x0000000Cu, "1.2.840.113556.1.5.56"},
+        {0x0000000Du, "1.2.840.113556.1.4.262"},
+        {0x0000000Eu, "1.2.840.113556.1.5.57"},
+        {0x0000000Fu, "1.2.840.113556.1.4.263"},
+        {0x00000010u, "1.2.840.113556.1.5.58"},
+        {0x00000011u, "1.2.840.113556.1.5.73"},
+        {0x00000012u, "1.2.840.113556.1.4.305"},
         {0x00000013u, "0.9.2342.19200300.100"},
         {0x00000014u, "2.16.840.1.113730.3"},
         {0x00000015u, "0.9.2342.19200300.100.1"},
@@ -559,6 +573,20 @@ QList<QPair<quint32, QByteArray>> prefixEntries()
         {0x00000018u, "2.5.21"},
         {0x00000019u, "2.5.18"},
         {0x0000001Au, "2.5.20"},
+        {0x0000001Bu, "1.3.6.1.4.1.1466.101.119"},
+        {0x0000001Cu, "2.16.840.1.113730.3.2"},
+        {0x0000001Du, "1.3.6.1.4.1.250.1"},
+        {0x0000001Eu, "1.2.840.113549.1.9"},
+        {0x0000001Fu, "0.9.2342.19200300.100.4"},
+        {0x00000020u, "1.2.840.113556.1.6.23"},
+        {0x00000021u, "1.2.840.113556.1.6.18.1"},
+        {0x00000022u, "1.2.840.113556.1.6.18.2"},
+        {0x00000023u, "1.2.840.113556.1.6.13.3"},
+        {0x00000024u, "1.2.840.113556.1.6.13.4"},
+        {0x00000025u, "1.3.6.1.1.1.1"},
+        {0x00000026u, "1.3.6.1.1.1.2"},
+        {0x00000027u, "1.3.6.1.4.1.7165.4.1"},
+        {0x00000028u, "1.3.6.1.4.1.7165.4.2"},
     };
     QList<QPair<quint32, QByteArray>> list;
     for (const auto &entry : kTable)
@@ -567,31 +595,22 @@ QList<QPair<quint32, QByteArray>> prefixEntries()
 }
 
 // The class half of the prefix map: the drsuapi_DsObjectClassId a class's
-// governsID reduces to, and the lDAPDisplayName the schema gives it. Measured
-// from a stock Samba 4.24.7 schema partition (governsID + lDAPDisplayName over
-// every classSchema entry); the ids agree with the ones drsuapi.idl names,
-// top = 0x00010000, classSchema = 0x0003000D, attributeSchema = 0x0003000E.
+// governsID reduces to through the 41-entry map above, and the lDAPDisplayName
+// the schema gives it. Measured from a stock Samba 4.24.7 schema partition
+// (governsID + lDAPDisplayName over every classSchema entry, 269 classes); the
+// ids agree with the ones drsuapi.idl names, top = 0x00010000,
+// classSchema = 0x0003000D, attributeSchema = 0x0003000E.
 namespace {
 struct ClassIdEntry { quint32 id; const char *name; };
 const ClassIdEntry kClassIds[] = {
-        {0x00010000u, "top"}, // 2.5.6.0
-        {0x00010002u, "country"}, // 2.5.6.2
-        {0x00010003u, "locality"}, // 2.5.6.3
-        {0x00010004u, "organization"}, // 2.5.6.4
-        {0x00010005u, "organizationalUnit"}, // 2.5.6.5
-        {0x00010006u, "person"}, // 2.5.6.6
-        {0x00010007u, "organizationalPerson"}, // 2.5.6.7
-        {0x00010008u, "organizationalRole"}, // 2.5.6.8
-        {0x00010009u, "groupOfNames"}, // 2.5.6.9
-        {0x0001000Au, "residentialPerson"}, // 2.5.6.10
-        {0x0001000Bu, "applicationProcess"}, // 2.5.6.11
-        {0x0001000Cu, "applicationEntity"}, // 2.5.6.12
-        {0x0001000Du, "dSA"}, // 2.5.6.13
-        {0x0001000Eu, "device"}, // 2.5.6.14
-        {0x00010010u, "certificationAuthority"}, // 2.5.6.16
-        {0x00010011u, "groupOfUniqueNames"}, // 2.5.6.17
-        {0x00010013u, "cRLDistributionPoint"}, // 2.5.6.19
-        {0x00030009u, "dMD"}, // 1.2.840.113556.1.3.9
+        {0x001F000Eu, "rFC822LocalPart"}, // 0.9.2342.19200300.100.4.14
+        {0x001F0011u, "domainRelatedObject"}, // 0.9.2342.19200300.100.4.17
+        {0x001F0012u, "friendlyCountry"}, // 0.9.2342.19200300.100.4.18
+        {0x001F0013u, "simpleSecurityObject"}, // 0.9.2342.19200300.100.4.19
+        {0x001F0005u, "account"}, // 0.9.2342.19200300.100.4.5
+        {0x001F0006u, "document"}, // 0.9.2342.19200300.100.4.6
+        {0x001F0007u, "room"}, // 0.9.2342.19200300.100.4.7
+        {0x001F0009u, "documentSeries"}, // 0.9.2342.19200300.100.4.9
         {0x0003000Bu, "crossRef"}, // 1.2.840.113556.1.3.11
         {0x0003000Du, "classSchema"}, // 1.2.840.113556.1.3.13
         {0x0003000Eu, "attributeSchema"}, // 1.2.840.113556.1.3.14
@@ -600,79 +619,22 @@ const ClassIdEntry kClassIds[] = {
         {0x0003002Eu, "mailRecipient"}, // 1.2.840.113556.1.3.46
         {0x0003003Au, "addressTemplate"}, // 1.2.840.113556.1.3.58
         {0x0003003Bu, "displayTemplate"}, // 1.2.840.113556.1.3.59
+        {0x00030009u, "dMD"}, // 1.2.840.113556.1.3.9
         {0x00090851u, "msDNS-ServerSettings"}, // 1.2.840.113556.1.4.2129
         {0x00090871u, "msAuthz-CentralAccessPolicies"}, // 1.2.840.113556.1.4.2161
         {0x00090872u, "msAuthz-CentralAccessRules"}, // 1.2.840.113556.1.4.2162
         {0x00090873u, "msAuthz-CentralAccessRule"}, // 1.2.840.113556.1.4.2163
         {0x00090874u, "msAuthz-CentralAccessPolicy"}, // 1.2.840.113556.1.4.2164
         {0x000A0001u, "securityObject"}, // 1.2.840.113556.1.5.1
-        {0x000A0002u, "samDomainBase"}, // 1.2.840.113556.1.5.2
-        {0x000A0003u, "samDomain"}, // 1.2.840.113556.1.5.3
-        {0x000A0004u, "builtinDomain"}, // 1.2.840.113556.1.5.4
-        {0x000A0005u, "samServer"}, // 1.2.840.113556.1.5.5
-        {0x000A0006u, "securityPrincipal"}, // 1.2.840.113556.1.5.6
-        {0x000A0008u, "group"}, // 1.2.840.113556.1.5.8
-        {0x000A0009u, "user"}, // 1.2.840.113556.1.5.9
         {0x000A000Au, "classRegistration"}, // 1.2.840.113556.1.5.10
-        {0x000A000Bu, "comConnectionPoint"}, // 1.2.840.113556.1.5.11
-        {0x000A000Cu, "configuration"}, // 1.2.840.113556.1.5.12
-        {0x000A000Eu, "connectionPoint"}, // 1.2.840.113556.1.5.14
-        {0x000A000Fu, "contact"}, // 1.2.840.113556.1.5.15
-        {0x000A0011u, "server"}, // 1.2.840.113556.1.5.17
-        {0x000A0012u, "domainPolicy"}, // 1.2.840.113556.1.5.18
-        {0x000A0014u, "leaf"}, // 1.2.840.113556.1.5.20
-        {0x000A0017u, "printQueue"}, // 1.2.840.113556.1.5.23
-        {0x000A0018u, "remoteMailRecipient"}, // 1.2.840.113556.1.5.24
-        {0x000A001Au, "rpcProfileElement"}, // 1.2.840.113556.1.5.26
-        {0x000A001Bu, "rpcEntry"}, // 1.2.840.113556.1.5.27
-        {0x000A001Cu, "secret"}, // 1.2.840.113556.1.5.28
-        {0x000A001Du, "serviceClass"}, // 1.2.840.113556.1.5.29
-        {0x000A001Eu, "serviceInstance"}, // 1.2.840.113556.1.5.30
-        {0x000A001Fu, "site"}, // 1.2.840.113556.1.5.31
-        {0x000A0021u, "storage"}, // 1.2.840.113556.1.5.33
-        {0x000A0022u, "trustedDomain"}, // 1.2.840.113556.1.5.34
-        {0x000A0024u, "volume"}, // 1.2.840.113556.1.5.36
-        {0x000A002Au, "dfsConfiguration"}, // 1.2.840.113556.1.5.42
-        {0x000A002Bu, "fTDfs"}, // 1.2.840.113556.1.5.43
-        {0x000A002Cu, "classStore"}, // 1.2.840.113556.1.5.44
-        {0x000A0031u, "packageRegistration"}, // 1.2.840.113556.1.5.49
-        {0x000A0034u, "fileLinkTracking"}, // 1.2.840.113556.1.5.52
-        {0x000A0035u, "typeLibrary"}, // 1.2.840.113556.1.5.53
-        {0x000A003Bu, "fileLinkTrackingEntry"}, // 1.2.840.113556.1.5.59
-        {0x000A0042u, "domain"}, // 1.2.840.113556.1.5.66
-        {0x000A0043u, "domainDNS"}, // 1.2.840.113556.1.5.67
-        {0x000A0044u, "applicationSiteSettings"}, // 1.2.840.113556.1.5.68
-        {0x000A0045u, "nTDSSiteSettings"}, // 1.2.840.113556.1.5.69
-        {0x000A0047u, "nTDSConnection"}, // 1.2.840.113556.1.5.71
-        {0x000A0048u, "nTDSService"}, // 1.2.840.113556.1.5.72
-        {0x000A0049u, "rpcServerElement"}, // 1.2.840.113556.1.5.73
-        {0x000A004Au, "categoryRegistration"}, // 1.2.840.113556.1.5.74
-        {0x000A004Cu, "foreignSecurityPrincipal"}, // 1.2.840.113556.1.5.76
-        {0x000A004Du, "controlAccessRight"}, // 1.2.840.113556.1.5.77
-        {0x000A004Eu, "licensingSiteSettings"}, // 1.2.840.113556.1.5.78
-        {0x000A0050u, "rpcGroup"}, // 1.2.840.113556.1.5.80
-        {0x000A0051u, "rpcServer"}, // 1.2.840.113556.1.5.81
-        {0x000A0052u, "rpcProfile"}, // 1.2.840.113556.1.5.82
-        {0x000A0053u, "rIDManager"}, // 1.2.840.113556.1.5.83
-        {0x000A0054u, "displaySpecifier"}, // 1.2.840.113556.1.5.84
-        {0x000A0055u, "dnsZone"}, // 1.2.840.113556.1.5.85
-        {0x000A0056u, "dnsNode"}, // 1.2.840.113556.1.5.86
-        {0x000A0059u, "nTFRSSettings"}, // 1.2.840.113556.1.5.89
-        {0x000A005Au, "linkTrackVolumeTable"}, // 1.2.840.113556.1.5.90
-        {0x000A005Bu, "linkTrackObjectMoveTable"}, // 1.2.840.113556.1.5.91
-        {0x000A005Cu, "linkTrackVolEntry"}, // 1.2.840.113556.1.5.92
-        {0x000A005Du, "linkTrackOMTEntry"}, // 1.2.840.113556.1.5.93
-        {0x000A005Eu, "serviceAdministrationPoint"}, // 1.2.840.113556.1.5.94
-        {0x000A005Fu, "subnetContainer"}, // 1.2.840.113556.1.5.95
-        {0x000A0060u, "subnet"}, // 1.2.840.113556.1.5.96
-        {0x000A0061u, "physicalLocation"}, // 1.2.840.113556.1.5.97
-        {0x000A0062u, "ipsecPolicy"}, // 1.2.840.113556.1.5.98
         {0x000A0066u, "nTFRSReplicaSet"}, // 1.2.840.113556.1.5.102
         {0x000A0068u, "meeting"}, // 1.2.840.113556.1.5.104
         {0x000A006Au, "queryPolicy"}, // 1.2.840.113556.1.5.106
         {0x000A006Bu, "sitesContainer"}, // 1.2.840.113556.1.5.107
+        {0x000A000Bu, "comConnectionPoint"}, // 1.2.840.113556.1.5.11
         {0x000A0076u, "ipsecFilter"}, // 1.2.840.113556.1.5.118
         {0x000A0077u, "ipsecNegotiationPolicy"}, // 1.2.840.113556.1.5.119
+        {0x000A000Cu, "configuration"}, // 1.2.840.113556.1.5.12
         {0x000A0078u, "ipsecISAKMPPolicy"}, // 1.2.840.113556.1.5.120
         {0x000A0079u, "ipsecNFA"}, // 1.2.840.113556.1.5.121
         {0x000A007Du, "addressBookContainer"}, // 1.2.840.113556.1.5.125
@@ -684,11 +646,13 @@ const ClassIdEntry kClassIds[] = {
         {0x000A0089u, "aCSPolicy"}, // 1.2.840.113556.1.5.137
         {0x000A008Au, "aCSSubnet"}, // 1.2.840.113556.1.5.138
         {0x000A008Bu, "lostAndFound"}, // 1.2.840.113556.1.5.139
+        {0x000A000Eu, "connectionPoint"}, // 1.2.840.113556.1.5.14
         {0x000A008Cu, "interSiteTransportContainer"}, // 1.2.840.113556.1.5.140
         {0x000A008Du, "interSiteTransport"}, // 1.2.840.113556.1.5.141
         {0x000A0092u, "remoteStorageServicePoint"}, // 1.2.840.113556.1.5.146
         {0x000A0093u, "siteLink"}, // 1.2.840.113556.1.5.147
         {0x000A0094u, "siteLinkBridge"}, // 1.2.840.113556.1.5.148
+        {0x000A000Fu, "contact"}, // 1.2.840.113556.1.5.15
         {0x000A0096u, "rRASAdministrationConnectionPoint"}, // 1.2.840.113556.1.5.150
         {0x000A0097u, "intellimirrorSCP"}, // 1.2.840.113556.1.5.151
         {0x000A0098u, "intellimirrorGroup"}, // 1.2.840.113556.1.5.152
@@ -702,11 +666,13 @@ const ClassIdEntry kClassIds[] = {
         {0x000A00A3u, "mSMQEnterpriseSettings"}, // 1.2.840.113556.1.5.163
         {0x000A00A4u, "mSMQSiteLink"}, // 1.2.840.113556.1.5.164
         {0x000A00A5u, "mSMQSettings"}, // 1.2.840.113556.1.5.165
+        {0x000A0011u, "server"}, // 1.2.840.113556.1.5.17
         {0x000A00AFu, "infrastructureUpdate"}, // 1.2.840.113556.1.5.175
         {0x000A00B0u, "msExchConfigurationContainer"}, // 1.2.840.113556.1.5.176
         {0x000A00B1u, "pKICertificateTemplate"}, // 1.2.840.113556.1.5.177
         {0x000A00B2u, "pKIEnrollmentService"}, // 1.2.840.113556.1.5.178
         {0x000A00B3u, "mSMQMigratedUser"}, // 1.2.840.113556.1.5.179
+        {0x000A0012u, "domainPolicy"}, // 1.2.840.113556.1.5.18
         {0x000A00B7u, "dSUISettings"}, // 1.2.840.113556.1.5.183
         {0x000A00B8u, "mS-SQL-SQLServer"}, // 1.2.840.113556.1.5.184
         {0x000A00B9u, "mS-SQL-OLAPServer"}, // 1.2.840.113556.1.5.185
@@ -720,6 +686,8 @@ const ClassIdEntry kClassIds[] = {
         {0x000A00C2u, "msCOM-PartitionSet"}, // 1.2.840.113556.1.5.194
         {0x000A00C3u, "msPKI-Key-Recovery-Agent"}, // 1.2.840.113556.1.5.195
         {0x000A00C4u, "msPKI-Enterprise-Oid"}, // 1.2.840.113556.1.5.196
+        {0x000A0002u, "samDomainBase"}, // 1.2.840.113556.1.5.2
+        {0x000A0014u, "leaf"}, // 1.2.840.113556.1.5.20
         {0x000A00C8u, "msWMI-PolicyTemplate"}, // 1.2.840.113556.1.5.200
         {0x000A00C9u, "msWMI-SimplePolicyTemplate"}, // 1.2.840.113556.1.5.201
         {0x000A00CAu, "msWMI-MergeablePolicyTemplate"}, // 1.2.840.113556.1.5.202
@@ -744,12 +712,14 @@ const ClassIdEntry kClassIds[] = {
         {0x000A00DDu, "msTAPI-RtConference"}, // 1.2.840.113556.1.5.221
         {0x000A00DEu, "msTAPI-RtPerson"}, // 1.2.840.113556.1.5.222
         {0x000A00DFu, "msPKI-PrivateKeyRecoveryAgent"}, // 1.2.840.113556.1.5.223
+        {0x000A0017u, "printQueue"}, // 1.2.840.113556.1.5.23
         {0x000A00EAu, "msDS-AzAdminManager"}, // 1.2.840.113556.1.5.234
         {0x000A00EBu, "msDS-AzApplication"}, // 1.2.840.113556.1.5.235
         {0x000A00ECu, "msDS-AzOperation"}, // 1.2.840.113556.1.5.236
         {0x000A00EDu, "msDS-AzScope"}, // 1.2.840.113556.1.5.237
         {0x000A00EEu, "msDS-AzTask"}, // 1.2.840.113556.1.5.238
         {0x000A00EFu, "msDS-AzRole"}, // 1.2.840.113556.1.5.239
+        {0x000A0018u, "remoteMailRecipient"}, // 1.2.840.113556.1.5.24
         {0x000A00F0u, "msieee80211-Policy"}, // 1.2.840.113556.1.5.240
         {0x000A00F1u, "msDS-AppData"}, // 1.2.840.113556.1.5.241
         {0x000A00F2u, "msDS-QuotaContainer"}, // 1.2.840.113556.1.5.242
@@ -763,6 +733,7 @@ const ClassIdEntry kClassIds[] = {
         {0x000A0101u, "msDFS-NamespaceAnchor"}, // 1.2.840.113556.1.5.257
         {0x000A0102u, "msDFS-Namespacev2"}, // 1.2.840.113556.1.5.258
         {0x000A0103u, "msDFS-Linkv2"}, // 1.2.840.113556.1.5.259
+        {0x000A001Au, "rpcProfileElement"}, // 1.2.840.113556.1.5.26
         {0x000A0104u, "msDFS-DeletedLinkv2"}, // 1.2.840.113556.1.5.260
         {0x000A0106u, "msImaging-PSPs"}, // 1.2.840.113556.1.5.262
         {0x000A0107u, "msImaging-PostScanProcess"}, // 1.2.840.113556.1.5.263
@@ -771,6 +742,7 @@ const ClassIdEntry kClassIds[] = {
         {0x000A010Au, "msSPP-ActivationObjectsContainer"}, // 1.2.840.113556.1.5.266
         {0x000A010Bu, "msSPP-ActivationObject"}, // 1.2.840.113556.1.5.267
         {0x000A010Du, "msDS-ClaimTypePropertyBase"}, // 1.2.840.113556.1.5.269
+        {0x000A001Bu, "rpcEntry"}, // 1.2.840.113556.1.5.27
         {0x000A010Eu, "msDS-ClaimTypes"}, // 1.2.840.113556.1.5.270
         {0x000A010Fu, "msDS-ResourceProperties"}, // 1.2.840.113556.1.5.271
         {0x000A0110u, "msDS-ClaimType"}, // 1.2.840.113556.1.5.272
@@ -781,6 +753,7 @@ const ClassIdEntry kClassIds[] = {
         {0x000A0115u, "msKds-ProvServerConfiguration"}, // 1.2.840.113556.1.5.277
         {0x000A0116u, "msKds-ProvRootKey"}, // 1.2.840.113556.1.5.278
         {0x000A0117u, "msDS-ValueType"}, // 1.2.840.113556.1.5.279
+        {0x000A001Cu, "secret"}, // 1.2.840.113556.1.5.28
         {0x000A0118u, "msDS-ClaimsTransformationPolicyType"}, // 1.2.840.113556.1.5.280
         {0x000A0119u, "msDS-ClaimsTransformationPolicies"}, // 1.2.840.113556.1.5.281
         {0x000A011Au, "msDS-GroupManagedServiceAccount"}, // 1.2.840.113556.1.5.282
@@ -789,6 +762,7 @@ const ClassIdEntry kClassIds[] = {
         {0x000A011Eu, "msDS-Device"}, // 1.2.840.113556.1.5.286
         {0x000A011Fu, "msDS-DeviceRegistrationServiceContainer"}, // 1.2.840.113556.1.5.287
         {0x000A0121u, "msDS-DeviceContainer"}, // 1.2.840.113556.1.5.289
+        {0x000A001Du, "serviceClass"}, // 1.2.840.113556.1.5.29
         {0x000A0123u, "msDS-AuthNPolicySilos"}, // 1.2.840.113556.1.5.291
         {0x000A0124u, "msDS-AuthNPolicySilo"}, // 1.2.840.113556.1.5.292
         {0x000A0125u, "msDS-AuthNPolicies"}, // 1.2.840.113556.1.5.293
@@ -796,14 +770,108 @@ const ClassIdEntry kClassIds[] = {
         {0x000A0129u, "msDS-KeyCredential"}, // 1.2.840.113556.1.5.297
         {0x000A012Au, "msDS-ShadowPrincipalContainer"}, // 1.2.840.113556.1.5.298
         {0x000A012Bu, "msDS-ShadowPrincipal"}, // 1.2.840.113556.1.5.299
+        {0x000A0003u, "samDomain"}, // 1.2.840.113556.1.5.3
+        {0x000A001Eu, "serviceInstance"}, // 1.2.840.113556.1.5.30
         {0x000A012Cu, "dnsZoneScopeContainer"}, // 1.2.840.113556.1.5.300
         {0x000A012Du, "dnsZoneScope"}, // 1.2.840.113556.1.5.301
+        {0x000A001Fu, "site"}, // 1.2.840.113556.1.5.31
+        {0x000A0021u, "storage"}, // 1.2.840.113556.1.5.33
+        {0x000A0022u, "trustedDomain"}, // 1.2.840.113556.1.5.34
+        {0x000A0024u, "volume"}, // 1.2.840.113556.1.5.36
+        {0x000A0004u, "builtinDomain"}, // 1.2.840.113556.1.5.4
+        {0x000A002Au, "dfsConfiguration"}, // 1.2.840.113556.1.5.42
+        {0x000A002Bu, "fTDfs"}, // 1.2.840.113556.1.5.43
+        {0x000A002Cu, "classStore"}, // 1.2.840.113556.1.5.44
+        {0x000A0031u, "packageRegistration"}, // 1.2.840.113556.1.5.49
+        {0x000A0005u, "samServer"}, // 1.2.840.113556.1.5.5
+        {0x000A0034u, "fileLinkTracking"}, // 1.2.840.113556.1.5.52
+        {0x000A0035u, "typeLibrary"}, // 1.2.840.113556.1.5.53
+        {0x000A003Bu, "fileLinkTrackingEntry"}, // 1.2.840.113556.1.5.59
+        {0x000A0006u, "securityPrincipal"}, // 1.2.840.113556.1.5.6
+        {0x000A0042u, "domain"}, // 1.2.840.113556.1.5.66
+        {0x000A0043u, "domainDNS"}, // 1.2.840.113556.1.5.67
+        {0x000A0044u, "applicationSiteSettings"}, // 1.2.840.113556.1.5.68
+        {0x000A0045u, "nTDSSiteSettings"}, // 1.2.840.113556.1.5.69
         {0x0017002Fu, "nTDSDSA"}, // 1.2.840.113556.1.5.7000.47
         {0x00170030u, "serversContainer"}, // 1.2.840.113556.1.5.7000.48
         {0x00170031u, "applicationSettings"}, // 1.2.840.113556.1.5.7000.49
         {0x00170035u, "crossRefContainer"}, // 1.2.840.113556.1.5.7000.53
         {0x00170038u, "ipsecBase"}, // 1.2.840.113556.1.5.7000.56
+        {0x000A0047u, "nTDSConnection"}, // 1.2.840.113556.1.5.71
+        {0x000A0048u, "nTDSService"}, // 1.2.840.113556.1.5.72
+        {0x000A0049u, "rpcServerElement"}, // 1.2.840.113556.1.5.73
+        {0x000A004Au, "categoryRegistration"}, // 1.2.840.113556.1.5.74
+        {0x000A004Cu, "foreignSecurityPrincipal"}, // 1.2.840.113556.1.5.76
+        {0x000A004Du, "controlAccessRight"}, // 1.2.840.113556.1.5.77
+        {0x000A004Eu, "licensingSiteSettings"}, // 1.2.840.113556.1.5.78
+        {0x000A0008u, "group"}, // 1.2.840.113556.1.5.8
+        {0x000A0050u, "rpcGroup"}, // 1.2.840.113556.1.5.80
+        {0x000A0051u, "rpcServer"}, // 1.2.840.113556.1.5.81
+        {0x000A0052u, "rpcProfile"}, // 1.2.840.113556.1.5.82
+        {0x000A0053u, "rIDManager"}, // 1.2.840.113556.1.5.83
+        {0x000A0054u, "displaySpecifier"}, // 1.2.840.113556.1.5.84
+        {0x000A0055u, "dnsZone"}, // 1.2.840.113556.1.5.85
+        {0x000A0056u, "dnsNode"}, // 1.2.840.113556.1.5.86
+        {0x000A0059u, "nTFRSSettings"}, // 1.2.840.113556.1.5.89
+        {0x000A0009u, "user"}, // 1.2.840.113556.1.5.9
+        {0x000A005Au, "linkTrackVolumeTable"}, // 1.2.840.113556.1.5.90
+        {0x000A005Bu, "linkTrackObjectMoveTable"}, // 1.2.840.113556.1.5.91
+        {0x000A005Cu, "linkTrackVolEntry"}, // 1.2.840.113556.1.5.92
+        {0x000A005Du, "linkTrackOMTEntry"}, // 1.2.840.113556.1.5.93
+        {0x000A005Eu, "serviceAdministrationPoint"}, // 1.2.840.113556.1.5.94
+        {0x000A005Fu, "subnetContainer"}, // 1.2.840.113556.1.5.95
+        {0x000A0060u, "subnet"}, // 1.2.840.113556.1.5.96
+        {0x000A0061u, "physicalLocation"}, // 1.2.840.113556.1.5.97
+        {0x000A0062u, "ipsecPolicy"}, // 1.2.840.113556.1.5.98
+        {0x00240001u, "msDFSR-LocalSettings"}, // 1.2.840.113556.1.6.13.4.1
+        {0x0024000Au, "msDFSR-Connection"}, // 1.2.840.113556.1.6.13.4.10
+        {0x00240002u, "msDFSR-Subscriber"}, // 1.2.840.113556.1.6.13.4.2
+        {0x00240003u, "msDFSR-Subscription"}, // 1.2.840.113556.1.6.13.4.3
+        {0x00240004u, "msDFSR-GlobalSettings"}, // 1.2.840.113556.1.6.13.4.4
+        {0x00240005u, "msDFSR-ReplicationGroup"}, // 1.2.840.113556.1.6.13.4.5
+        {0x00240006u, "msDFSR-Content"}, // 1.2.840.113556.1.6.13.4.6
+        {0x00240007u, "msDFSR-ContentSet"}, // 1.2.840.113556.1.6.13.4.7
+        {0x00240008u, "msDFSR-Topology"}, // 1.2.840.113556.1.6.13.4.8
+        {0x00240009u, "msDFSR-Member"}, // 1.2.840.113556.1.6.13.4.9
+        {0x002200D3u, "msSFU30MailAliases"}, // 1.2.840.113556.1.6.18.2.211
+        {0x002200D4u, "msSFU30NetId"}, // 1.2.840.113556.1.6.18.2.212
+        {0x002200D7u, "msSFU30DomainInfo"}, // 1.2.840.113556.1.6.18.2.215
+        {0x002200D8u, "msSFU30NetworkUser"}, // 1.2.840.113556.1.6.18.2.216
+        {0x002200D9u, "msSFU30NISMapConfig"}, // 1.2.840.113556.1.6.18.2.217
+        {0x00200002u, "msPrint-ConnectionPolicy"}, // 1.2.840.113556.1.6.23.2
+        {0x00260000u, "posixAccount"}, // 1.3.6.1.1.1.2.0
+        {0x00260001u, "shadowAccount"}, // 1.3.6.1.1.1.2.1
+        {0x0026000Au, "nisObject"}, // 1.3.6.1.1.1.2.10
+        {0x0026000Bu, "ieee802Device"}, // 1.3.6.1.1.1.2.11
+        {0x0026000Cu, "bootableDevice"}, // 1.3.6.1.1.1.2.12
+        {0x00260002u, "posixGroup"}, // 1.3.6.1.1.1.2.2
+        {0x00260003u, "ipService"}, // 1.3.6.1.1.1.2.3
+        {0x00260004u, "ipProtocol"}, // 1.3.6.1.1.1.2.4
+        {0x00260005u, "oncRpc"}, // 1.3.6.1.1.1.2.5
+        {0x00260006u, "ipHost"}, // 1.3.6.1.1.1.2.6
+        {0x00260007u, "ipNetwork"}, // 1.3.6.1.1.1.2.7
+        {0x00260008u, "nisNetgroup"}, // 1.3.6.1.1.1.2.8
+        {0x00260009u, "nisMap"}, // 1.3.6.1.1.1.2.9
+        {0x001B0002u, "dynamicObject"}, // 1.3.6.1.4.1.1466.101.119.2
+        {0x001C0002u, "inetOrgPerson"}, // 2.16.840.1.113730.3.2.2
         {0x001A0001u, "subSchema"}, // 2.5.20.1
+        {0x00010000u, "top"}, // 2.5.6.0
+        {0x0001000Au, "residentialPerson"}, // 2.5.6.10
+        {0x0001000Bu, "applicationProcess"}, // 2.5.6.11
+        {0x0001000Cu, "applicationEntity"}, // 2.5.6.12
+        {0x0001000Du, "dSA"}, // 2.5.6.13
+        {0x0001000Eu, "device"}, // 2.5.6.14
+        {0x00010010u, "certificationAuthority"}, // 2.5.6.16
+        {0x00010011u, "groupOfUniqueNames"}, // 2.5.6.17
+        {0x00010013u, "cRLDistributionPoint"}, // 2.5.6.19
+        {0x00010002u, "country"}, // 2.5.6.2
+        {0x00010003u, "locality"}, // 2.5.6.3
+        {0x00010004u, "organization"}, // 2.5.6.4
+        {0x00010005u, "organizationalUnit"}, // 2.5.6.5
+        {0x00010006u, "person"}, // 2.5.6.6
+        {0x00010007u, "organizationalPerson"}, // 2.5.6.7
+        {0x00010008u, "organizationalRole"}, // 2.5.6.8
+        {0x00010009u, "groupOfNames"}, // 2.5.6.9
 };
 } // namespace
 
