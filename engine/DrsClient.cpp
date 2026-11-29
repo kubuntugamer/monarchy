@@ -317,6 +317,25 @@ bool walkChain(Ndr::Reader *reader, QList<ChainEntry> *entries, int depth = 0)
         return false;
     if (isNcHead == 0 && !reader->skip(16)) // the parent GUID body
         return false;
+    // pMetaDataExt: a stock DC sends one body per element behind its parent
+    // GUID, and node 0 has no parent body to skip so its metadata follows its
+    // attribute block directly. Both counts land on the stream-absolute
+    // eight-byte boundary, so the padding after each depends on where the
+    // body starts; a fixed four bytes is right for one element and four bytes
+    // early for the next. Each entry is dwVersion, a reserved word, the
+    // timeChanged FILETIME, the originating DSA GUID and its USN.
+    if (metaDataRef != 0) {
+        quint32 propCount = 0;
+        if (!reader->u32(&propCount) || propCount > 4096)
+            return false;
+        reader->align(8);
+        quint32 propMax = 0;
+        if (!reader->u32(&propMax) || propMax != propCount)
+            return false;
+        reader->align(8);
+        if (!reader->skip(int(propCount) * 40))
+            return false;
+    }
     entries->append(entry);
     return true;
 }
@@ -864,36 +883,39 @@ bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *obje
     // from the count on: the second word is padding, not a field. Reading five
     // words from the count made the cursor count zero and asked for the prefix
     // table four bytes early.
-    if (utdRef == 0)
-        return false;
-    quint32 arrayCount = 0;
-    if (!reader.u32(&arrayCount) || arrayCount > 1024)
-        return false;
-    reader.align(8);
-    quint32 vectorVersion = 0;
-    quint32 headReserved = 0;
-    quint32 cursorCount = 0;
-    quint32 tailReserved = 0;
-    if (!reader.u32(&vectorVersion) || !reader.u32(&headReserved)
-        || !reader.u32(&cursorCount) || !reader.u32(&tailReserved))
-        return false;
-    if (cursorCount > 1024)
-        return false;
+    // pUpToDateVecSrc is optional: a stock DC may answer with a NULL referent
+    // and write no vector at all, leaving the prefix table directly behind the
+    // fixed part. Only a live referent introduces the array.
     quint64 cursorHigh = 0;
-    for (quint32 i = 0; i < cursorCount; ++i) {
-        if (!reader.skip(16)) // uuidSourceDsaInvocationID
+    if (utdRef != 0) {
+        quint32 arrayCount = 0;
+        if (!reader.u32(&arrayCount) || arrayCount > 1024)
             return false;
         reader.align(8);
-        quint64 high = 0;
-        if (!reader.u64(&high))
+        quint32 vectorVersion = 0;
+        quint32 headReserved = 0;
+        quint32 cursorCount = 0;
+        quint32 tailReserved = 0;
+        if (!reader.u32(&vectorVersion) || !reader.u32(&headReserved)
+            || !reader.u32(&cursorCount) || !reader.u32(&tailReserved))
             return false;
-        if (vectorVersion >= 2) {
-            quint64 lastSync = 0;
-            if (!reader.u64(&lastSync))
+        if (cursorCount > 1024)
+            return false;
+        for (quint32 i = 0; i < cursorCount; ++i) {
+            if (!reader.skip(16)) // uuidSourceDsaInvocationID
                 return false;
+            reader.align(8);
+            quint64 high = 0;
+            if (!reader.u64(&high))
+                return false;
+            if (vectorVersion >= 2) {
+                quint64 lastSync = 0;
+                if (!reader.u64(&lastSync))
+                    return false;
+            }
+            if (i == 0)
+                cursorHigh = high;
         }
-        if (i == 0)
-            cursorHigh = high;
     }
     *usnHigh = cursorHigh != 0 ? cursorHigh : qMax(usnToHigh, usnHighProp);
 

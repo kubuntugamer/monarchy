@@ -22,6 +22,7 @@
 #include <QThread>
 
 #include <functional>
+#include <tuple>
 #include <utility>
 
 #include "Drs.h"
@@ -784,6 +785,162 @@ private slots:
         liveReferent[nullReferent] = '\x48';
         QVERIFY(!DrsWire::parseGetNCChangesReply(liveReferent, &objects, &usnHigh,
                                                  &moreData, &werr));
+    }
+
+    // pMetaDataExt: every chain element carries one body behind its parent
+    // GUID, and node 0 — the NC head — has no parent GUID body to skip, so its
+    // metadata follows its attribute block directly. Each body is a count, the
+    // deferred array's own count on the stream-absolute eight-byte boundary,
+    // then 40-byte entries. Which of the two pads is present depends on where
+    // the body starts, so a fixed four bytes is right for one element and four
+    // bytes early for the next. Samba 4.24.7 writes both shapes in one reply
+    // and our reader stopped at 14824 reading a DSNAME where a body began.
+    void aChainElementSkipsItsMetadataBodyOnTheStreamBoundary()
+    {
+        auto reply = [](const QString &dn) {
+            QByteArray stub;
+            appendU32(stub, 6); // pdwOutVersion
+            appendU32(stub, 6); // union tag: DRS_MSG_GETCHGREPLY_V6
+            stub.append(QByteArray(32, '\0')); // uuidDsaObjSrc, uuidInvocIdSrc
+            appendU32(stub, 0x00020000u);      // pNC: present
+            while (stub.size() % 8 != 0)
+                stub.append('\0');
+            for (int i = 0; i < 6; ++i)
+                stub.append(QByteArray(8, '\0')); // usnvecFrom, usnTo
+            appendU32(stub, 0x00020004u); // pUpToDateVecSrc
+            appendU32(stub, 0);           // PrefixTableSrc.PrefixCount
+            appendU32(stub, 0);           // pPrefixEntry: none
+            appendU32(stub, 0);           // ulExtendedRet
+            appendU32(stub, 1);           // cNumObjects
+            appendU32(stub, 0);           // cNumBytes
+            appendU32(stub, 0x00020020u); // pObjects
+            appendU32(stub, 0);           // fMoreData
+            appendU32(stub, 1);           // nc_object_count
+            appendU32(stub, 0);           // nc_linked_attributes_count
+            appendU32(stub, 0);           // linked_attributes_count
+            appendU32(stub, 0);           // linked_attributes: none
+            appendU32(stub, 0);           // drs_error
+            appendDsName(stub, dn);
+
+            appendU32(stub, 1); // the vector's conformant count
+            while (stub.size() % 8 != 0)
+                stub.append('\0');
+            appendU32(stub, 2); // dwVersion
+            appendU32(stub, 0); // dwReserved1
+            appendU32(stub, 1); // cNumCursors
+            appendU32(stub, 0); // dwReserved2
+            stub.append(QByteArray(16, '\0')); // uuidSourceDsaInvocationID
+            stub.append(QByteArray(16, '\0')); // usnHighPropUpdate, last sync
+            appendU32(stub, 0); // the prefix table's own count
+
+            appendU32(stub, 0);           // pNextEntInf: the last element
+            appendU32(stub, 0x00020040u); // pName
+            appendU32(stub, 1);           // ulFlags: ENTINF_FROM_MASTER
+            appendU32(stub, 0);           // AttrBlock.attrCount
+            appendU32(stub, 0);           // pAttr: none
+            appendU32(stub, 1);           // fIsNCPrefix
+            appendU32(stub, 0);           // pParentGuid: none
+            appendU32(stub, 0x00020060u); // pMetaDataExt
+            appendDsName(stub, dn);
+
+            const int bodyStart = stub.size();
+            appendU32(stub, 3); // cNumProps
+            while (stub.size() % 8 != 0)
+                stub.append('\0');
+            const int maxAt = stub.size();
+            appendU32(stub, 3); // the array's own count mirrors cNumProps
+            while (stub.size() % 8 != 0)
+                stub.append('\0');
+            for (int i = 0; i < 3; ++i) {
+                appendU32(stub, 1); // dwVersion
+                appendU32(stub, 0);
+                stub.append(QByteArray(8, '\0'));  // timeChanged
+                stub.append(QByteArray(16, '\0')); // uuidDsaOriginating
+                stub.append(QByteArray(8, '\0'));  // usnOriginating
+            }
+            return std::make_tuple(stub, bodyStart, maxAt - bodyStart);
+        };
+
+        // The name length decides the body's place on an eight-byte boundary,
+        // and with it which pad the body carries.
+        const QStringList names{QStringLiteral("DC=cyberdyne,DC=lan"),
+                                QStringLiteral("CN=averylongname,CN=Users,DC=cyberdyne,DC=lan")};
+        QSet<int> parities;
+        QSet<int> maxOffsets;
+        for (const QString &dn : names) {
+            const auto built = reply(dn);
+            parities.insert(std::get<1>(built) % 8);
+            maxOffsets.insert(std::get<2>(built));
+            QList<DirectoryObject> objects;
+            quint64 usnHigh = 0;
+            bool moreData = true;
+            quint32 werr = 1;
+            QVERIFY(DrsWire::parseGetNCChangesReply(std::get<0>(built), &objects, &usnHigh,
+                                                    &moreData, &werr));
+            QCOMPARE(objects.size(), 1);
+            QCOMPARE(objects.at(0).id, dn);
+        }
+        // Both parities were exercised: one body pads after the first count,
+        // the other only after the second.
+        QCOMPARE(parities.size(), 2);
+        QCOMPARE(maxOffsets.size(), 2);
+    }
+
+    // pUpToDateVecSrc is optional: Samba 4.24.7 answered the Configuration NC
+    // with a NULL referent and wrote no vector at all, leaving the prefix table
+    // directly behind the fixed part. Our reader refused the reply instead of
+    // reading that table, so the pull never reached the other naming contexts.
+    void aNullUptodateVectorLeavesThePrefixTableBehindTheFixedPart()
+    {
+        QByteArray stub;
+        appendU32(stub, 6); // pdwOutVersion
+        appendU32(stub, 6); // union tag: DRS_MSG_GETCHGREPLY_V6
+        stub.append(QByteArray(32, '\0')); // uuidDsaObjSrc, uuidInvocIdSrc
+        appendU32(stub, 0x00020000u);      // pNC: present
+        while (stub.size() % 8 != 0)
+            stub.append('\0');
+        auto appendU64 = [&stub](quint64 value) {
+            for (int i = 0; i < 8; ++i)
+                stub.append(char((value >> (8 * i)) & 0xff));
+        };
+        for (int i = 0; i < 3; ++i) // usnvecFrom echoes the request
+            appendU64(0);
+        appendU64(0);    // usnTo.usnHighObjUpdate
+        appendU64(0);    // usnTo.usnReserved
+        appendU64(4194); // usnTo.usnHighPropUpdate
+        appendU32(stub, 0);           // pUpToDateVecSrc: NULL, no body follows
+        appendU32(stub, 1);           // PrefixTableSrc.PrefixCount
+        appendU32(stub, 0x00020008u); // pPrefixEntry
+        appendU32(stub, 0);           // ulExtendedRet
+        appendU32(stub, 0);           // cNumObjects
+        appendU32(stub, 0);           // cNumBytes
+        appendU32(stub, 0);           // pObjects: none
+        appendU32(stub, 0);           // fMoreData
+        appendU32(stub, 0);           // nc_object_count
+        appendU32(stub, 0);           // nc_linked_attributes_count
+        appendU32(stub, 0);           // linked_attributes_count
+        appendU32(stub, 0);           // linked_attributes: none
+        appendU32(stub, 0);           // drs_error
+        appendDsName(stub, kBaseDn);
+
+        // The table, with no vector bytes in front of it.
+        appendU32(stub, 1); // the array's own count
+        appendU32(stub, 0); // ndx
+        appendU32(stub, 2); // length
+        appendU32(stub, 0x00020010u);
+        appendU32(stub, 2); // the leaf array's own count
+        stub.append(QByteArray::fromHex("5504"));
+
+        QList<DirectoryObject> objects;
+        quint64 usnHigh = 0;
+        bool moreData = true;
+        quint32 werr = 1;
+        QVERIFY(DrsWire::parseGetNCChangesReply(stub, &objects, &usnHigh, &moreData, &werr));
+        QCOMPARE(werr, quint32(0));
+        QVERIFY(!moreData);
+        QVERIFY(objects.isEmpty());
+        // With no cursor to report, the high-water mark comes from usnTo.
+        QCOMPARE(usnHigh, quint64(4194));
     }
 
     // A capped cycle reports fMoreData and the cursor it reached, and asking
