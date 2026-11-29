@@ -450,17 +450,25 @@ DirectoryObject toDirectoryObject(const ChainEntry &entry, QSet<quint32> *unname
         const QString text = it.value().isEmpty() ? QString() : valueText(attid, it.value().first());
         if (attid == kAttidObjectClass) {
             // The whole chain is what says which class the object is; a chain
-            // with no class this store names leaves the first value standing,
-            // which is what a sender that serves one value means by it. The
-            // chain is kept the way an LDAP write keeps it (joined by ';'), so
-            // the matcher and the entry builder read a pulled object and a
-            // written one alike.
+            // with no class this store names leaves the most specific value
+            // standing, which is what a sender that serves one value means by
+            // it. The chain is kept the way an LDAP write keeps it (joined by
+            // ';'), so the matcher and the entry builder read a pulled object
+            // and a written one alike.
+            // Each value is a drsuapi_DsObjectClassId, four bytes
+            // little-endian, not a UTF-16 name: reading them as strings is
+            // what served `07 01` where a class belonged. A stock DC writes
+            // the chain most specific first; the store keeps it the other way
+            // round, the way an LDAP write and the provisioner keep it.
             QStringList chain;
             for (const QByteArray &value : it.value()) {
-                const QString candidate = valueText(attid, value);
+                if (value.size() != 4)
+                    continue;
+                const QString candidate =
+                    Drs::classNameForClassId(readLe32(value, 0));
                 if (candidate.isEmpty())
                     continue;
-                chain.append(candidate);
+                chain.prepend(candidate);
                 const int rank = classSpecificity(candidate.toLower());
                 if (rank > classRank) {
                     classRank = rank;
@@ -471,7 +479,7 @@ DirectoryObject toDirectoryObject(const ChainEntry &entry, QSet<quint32> *unname
                 object.attributes.insert(QStringLiteral("objectClass"),
                                          chain.join(QLatin1Char(';')));
             if (objectClass.isEmpty() && !chain.isEmpty())
-                objectClass = chain.first();
+                objectClass = chain.last();
             continue;
         }
         if (attid == kAttidMember) {

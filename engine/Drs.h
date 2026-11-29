@@ -71,6 +71,16 @@ bool unpackReplicaDestination(const QString &value, ReplicaDestination *destinat
 QList<QPair<quint32, QByteArray>> prefixTable();
 QByteArray partialBinaryOid(const char *oidText);
 
+// objectClass is the one replicated attribute whose values are not strings:
+// each value is a drsuapi_DsObjectClassId, the class's governsID reduced the
+// same way an attribute's OID becomes an ATTID (u32 prefix table entry << 16 |
+// final arc). A stock DC serves a user as 0x000A0009, 0x00010007, 0x00010006,
+// 0x00010000 — user, organizationalPerson, person, top, most specific first.
+// The table below is the class half of a Samba 4.24.7 schema read back through
+// governsID and lDAPDisplayName; an id it does not carry stays unnamed.
+QString classNameForClassId(quint32 classId);
+quint32 classIdForClass(const QString &className);
+
 // Stable per-DC identity, derived from the domain SID and DC name so cursors
 // and GUID checks survive a restart without a store write.
 QUuid invocationId(const QString &domainSid, const QString &dcName);

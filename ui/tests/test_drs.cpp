@@ -1233,13 +1233,15 @@ private slots:
         QCOMPARE(user->firstValue.value(0x00090092u),
                  Ndr::sidFromString(QStringLiteral("S-1-5-21-1-2-3-500")));
         QCOMPARE(user->firstValue.value(0x00090008u), packed(512));
-        // objectClass is the whole chain, most general first (MS-ADTS
-        // 3.1.1.3); a partner types the object by the most specific entry.
+        // objectClass is not a string list: each value is a
+        // drsuapi_DsObjectClassId, and the chain travels most specific first
+        // (a stock 4.24.7 DC serves a user as user, organizationalPerson,
+        // person, top). A partner types the object by the first entry.
         QCOMPARE(user->values.value(0x00000000u).size(), 4);
-        QCOMPARE(user->values.value(0x00000000u).value(0),
-                 Ndr::utf16le(QStringLiteral("top")));
-        QCOMPARE(user->values.value(0x00000000u).value(3),
-                 Ndr::utf16le(QStringLiteral("user")));
+        QCOMPARE(user->values.value(0x00000000u).value(0), packed(0x000A0009u));
+        QCOMPARE(user->values.value(0x00000000u).value(1), packed(0x00010007u));
+        QCOMPARE(user->values.value(0x00000000u).value(2), packed(0x00010006u));
+        QCOMPARE(user->values.value(0x00000000u).value(3), packed(0x00010000u));
         QCOMPARE(user->firstValue.value(0x00000031u),
                  Ndr::utf16le(user->dn));
         QCOMPARE(user->firstValue.value(0x00090001u),
