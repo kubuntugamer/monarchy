@@ -851,17 +851,24 @@ bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *obje
             return false;
     }
 
-    // UPTODATE_VECTOR_V2_EXT: the head words, then one cursor per source DSA.
+    // UPTODATE_VECTOR_V2_EXT: the deferred array's own conformant count, then
+    // the four head words on the eight-byte boundary the cursors' USN needs,
+    // then one cursor per source DSA. Samba 4.24.7 writes `1, 0, 2, 0, 1, 0`
+    // from the count on: the second word is padding, not a field. Reading five
+    // words from the count made the cursor count zero and asked for the prefix
+    // table four bytes early.
     if (utdRef == 0)
         return false;
     quint32 arrayCount = 0;
+    if (!reader.u32(&arrayCount) || arrayCount > 1024)
+        return false;
+    reader.align(8);
     quint32 vectorVersion = 0;
     quint32 headReserved = 0;
     quint32 cursorCount = 0;
     quint32 tailReserved = 0;
-    if (!reader.u32(&arrayCount) || !reader.u32(&vectorVersion)
-        || !reader.u32(&headReserved) || !reader.u32(&cursorCount)
-        || !reader.u32(&tailReserved))
+    if (!reader.u32(&vectorVersion) || !reader.u32(&headReserved)
+        || !reader.u32(&cursorCount) || !reader.u32(&tailReserved))
         return false;
     if (cursorCount > 1024)
         return false;

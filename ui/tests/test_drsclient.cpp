@@ -564,6 +564,100 @@ private slots:
         QCOMPARE(stub.mid(0xcc), Ndr::utf16le(QStringLiteral("DC=cyberdyne,DC=lan\0")));
     }
 
+    // The uptodate vector in a reply from a stock DC: the deferred array's own
+    // conformant count, four bytes of padding to the struct's eight-byte
+    // boundary, then the four head words and the cursors. Samba 4.24.7 writes
+    // exactly `1, 0, 2, 0, 1, 0` there and puts its prefix table's 42 at 304;
+    // reading five words from the count made the cursor count zero and asked
+    // for the table at 268.
+    void anUptodateVectorFollowsItsArrayCountOnAnEightByteBoundary()
+    {
+        QByteArray stub;
+        appendU32(stub, 6); // pdwOutVersion
+        appendU32(stub, 6); // union tag: DRS_MSG_GETCHGREPLY_V6
+        stub.append(QByteArray(32, '\0')); // uuidDsaObjSrc, uuidInvocIdSrc
+        appendU32(stub, 0x00020000u);      // pNC: present
+        while (stub.size() % 8 != 0)
+            stub.append('\0');
+        auto appendU64 = [&stub](quint64 value) {
+            for (int i = 0; i < 8; ++i)
+                stub.append(char((value >> (8 * i)) & 0xff));
+        };
+        for (int i = 0; i < 3; ++i)       // usnvecFrom echoes the request
+            appendU64(0);
+        appendU64(0);    // usnTo.usnHighObjUpdate
+        appendU64(0);    // usnTo.usnReserved
+        appendU64(4194); // usnTo.usnHighPropUpdate
+        appendU32(stub, 0x00020004u); // pUpToDateVecSrc
+        appendU32(stub, 42);          // PrefixTableSrc.PrefixCount
+        appendU32(stub, 0x00020008u); // pPrefixEntry
+        appendU32(stub, 0);           // ulExtendedRet
+        appendU32(stub, 0);           // cNumObjects
+        appendU32(stub, 0);           // cNumBytes
+        appendU32(stub, 0);           // pObjects: none
+        appendU32(stub, 0);           // fMoreData
+        appendU32(stub, 0);           // nc_object_count
+        appendU32(stub, 0);           // nc_linked_attributes_count
+        appendU32(stub, 0);           // linked_attributes_count
+        appendU32(stub, 0);           // linked_attributes: none
+        appendU32(stub, 0);           // drs_error
+
+        // The naming context, exactly as the reply defers it: 20 units with
+        // the terminator, a 96-byte struct, NameLen 19.
+        QCOMPARE(stub.size(), 148);
+        const QByteArray chars = wideString(QStringLiteral("DC=cyberdyne,DC=lan"));
+        appendU32(stub, 20); // conformant count, terminator included
+        appendU32(stub, 96); // structLen: 56 + 40
+        appendU32(stub, 24); // SidLen
+        stub.append(QByteArray(16 + 28, '\0')); // GUID and the SID slot
+        appendU32(stub, 19);                    // NameLen: the characters
+        stub.append(chars);
+
+        // The vector: count, pad to 8, four head words, one 32-byte cursor.
+        QCOMPARE(stub.size(), 248);
+        appendU32(stub, 1);                     // conformant array count
+        appendU32(stub, 0);                     // pad to the struct's eight
+        QCOMPARE(stub.size(), 256);
+        appendU32(stub, 2);                     // dwVersion
+        appendU32(stub, 0);                     // dwReserved1
+        appendU32(stub, 1);                     // cNumCursors
+        appendU32(stub, 0);                     // dwReserved2
+        stub.append(QByteArray::fromHex("eb8f3321a1f24f2d9c1e8a5b6f0d3c2e")); // invocation
+        appendU64(4194);                        // usnHighPropUpdate
+        appendU64(0);                           // timeLastSyncSuccess
+        QCOMPARE(stub.size(), 304);
+
+        // The prefix table: its own count, the triples, then the OID bytes.
+        appendU32(stub, 42);
+        for (quint32 i = 0; i < 42; ++i) {
+            appendU32(stub, i); // ndx
+            appendU32(stub, 2); // length
+            appendU32(stub, 0x00020010u + i);
+        }
+        for (quint32 i = 0; i < 42; ++i) {
+            appendU32(stub, 2); // the array's own count
+            stub.append(QByteArray::fromHex("5504"));
+            while (stub.size() % 4 != 0)
+                stub.append('\0');
+        }
+
+        QList<DirectoryObject> objects;
+        quint64 usnHigh = 0;
+        bool moreData = true;
+        quint32 werr = 1;
+        QVERIFY(DrsWire::parseGetNCChangesReply(stub, &objects, &usnHigh, &moreData, &werr));
+        QCOMPARE(werr, quint32(0));
+        QVERIFY(!moreData);
+        QVERIFY(objects.isEmpty());
+        QCOMPARE(usnHigh, quint64(4194));
+
+        // The four bytes of padding are load-bearing: without them every head
+        // word moves up one and the table count is read from the cursors.
+        QByteArray unpadded = stub.left(248) + stub.mid(256);
+        QVERIFY(!DrsWire::parseGetNCChangesReply(unpadded, &objects, &usnHigh, &moreData,
+                                                &werr));
+    }
+
     // A capped cycle reports fMoreData and the cursor it reached, and asking
     // again from that cursor delivers the rest. This is the loop a pull
     // replication runs.

@@ -431,16 +431,21 @@ Node chainElement(int index, const QList<DirectoryObject> &batch,
     return element;
 }
 
-// UPTODATE_VECTOR_V2_EXT defer: version, reserved, cursor count, reserved,
-// then the cursor array (max_count then the cursors). One cursor: this DC's
-// invocation id and the delivered USN (V2 cursors carry the 32-byte form).
+// UPTODATE_VECTOR_V2_EXT defer: the array's conformant count, then the struct
+// on the eight-byte boundary its USN needs (the count leaves four bytes of
+// pad), version, reserved, cursor count, reserved, then the cursors. One
+// cursor: this DC's invocation id and the delivered USN (V2 cursors carry the
+// 32-byte form).
 Node uptodatenessNode(const QUuid &invocationId, quint64 usn)
 {
     Node vector;
     // rgCursors is conformant, so its count precedes the struct (MS-RPCE
-    // 14.3.7.2); the cursors themselves follow the four head words directly.
+    // 14.3.7.2); the struct itself aligns to 8, which pads the four bytes
+    // after the count.
     vector.spine.append(u32Piece(1u));  // array count (precedes the struct)
-    vector.spine.append(u32Piece(2u));  // dwVersion
+    Node::Piece version = u32Piece(2u); // dwVersion
+    version.align = 8;
+    vector.spine.append(version);
     vector.spine.append(u32Piece(0u));  // dwReserved1
     vector.spine.append(u32Piece(1u));  // cNumCursors
     vector.spine.append(u32Piece(0u));  // dwReserved2
@@ -456,7 +461,9 @@ Node uptodatenessV1Node(const QUuid &invocationId, quint64 usn)
 {
     Node vector;
     vector.spine.append(u32Piece(1u));  // array count (precedes the struct)
-    vector.spine.append(u32Piece(1u));  // dwVersion
+    Node::Piece version = u32Piece(1u); // dwVersion
+    version.align = 8;
+    vector.spine.append(version);
     vector.spine.append(u32Piece(0u));  // dwReserved1
     vector.spine.append(u32Piece(1u));  // cNumCursors
     vector.spine.append(u32Piece(0u));  // dwReserved2
