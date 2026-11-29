@@ -10,6 +10,7 @@
 #include <QTcpSocket>
 #include <QUuid>
 
+#include "Asn1.h"
 #include "Drs.h"
 #include "Ndr.h"
 
@@ -471,6 +472,133 @@ bool walkLinkValues(Ndr::Reader *reader, quint32 count, QList<DrsWire::LinkValue
     return true;
 }
 
+// One LDAPMessage out of a stream: the outer SEQUENCE's bytes are not needed,
+// only where the next one starts.
+bool takeLdapMessage(QByteArray *buffer, Asn1::Element *message)
+{
+    if (buffer->size() < 2)
+        return false;
+    int consumed = 0;
+    if (!Asn1::parse(*buffer, message, &consumed) || consumed <= 0)
+        return false;
+    buffer->remove(0, consumed);
+    return true;
+}
+
+bool fetchRootDseNamingContextsImpl(const QString &host, quint16 port, const QString &suffix,
+                                    QStringList *contexts, QString *error)
+{
+    if (!contexts)
+        return false;
+    QTcpSocket socket;
+    socket.connectToHost(host, port);
+    if (!socket.waitForConnected(3000)) {
+        if (error)
+            *error = QStringLiteral("root DSE: %1 did not accept an LDAP connection").arg(host);
+        return false;
+    }
+
+    // An anonymous simple bind, then a base-object search for the one attribute
+    // that names the partitions. A stock DC allows anonymous reads of the root
+    // DSE even when it refuses a simple bind over cleartext.
+    const auto send = [&socket](const QByteArray &op, quint32 id) {
+        QByteArray message = Asn1::integer(0x02, id);
+        message.append(op);
+        const QByteArray pdu = Asn1::sequence(message);
+        return socket.write(pdu) == pdu.size() && socket.waitForBytesWritten(3000);
+    };
+    QByteArray bindAuth = Asn1::tlv(0x80, QByteArray());
+    QByteArray bindBody = Asn1::integer(0x02, 3);
+    bindBody.append(Asn1::octets(0x04, QByteArray()));
+    bindBody.append(bindAuth);
+    if (!send(Asn1::tlv(0x60, bindBody), 1)) {
+        if (error)
+            *error = QStringLiteral("root DSE: the bind could not be sent");
+        return false;
+    }
+
+    QByteArray buffer;
+    const auto readOne = [&](Asn1::Element *message) {
+        QDeadlineTimer deadline(3000);
+        while (true) {
+            if (takeLdapMessage(&buffer, message))
+                return true;
+            const qint64 remaining = deadline.remainingTime();
+            if (remaining <= 0)
+                return false;
+            if (!socket.waitForReadyRead(int(remaining)))
+                return takeLdapMessage(&buffer, message);
+            buffer.append(socket.readAll());
+        }
+    };
+
+    Asn1::Element message;
+    if (!readOne(&message) || !Asn1::child(message, 0x61)) {
+        if (error)
+            *error = QStringLiteral("root DSE: no bind response");
+        return false;
+    }
+    const Asn1::Element *bindResponse = Asn1::child(message, 0x61);
+    const QList<const Asn1::Element *> bindFields = Asn1::children(*bindResponse, 0x0A);
+    if (bindFields.isEmpty() || Asn1::toInteger(*bindFields.first()) != 0) {
+        if (error)
+            *error = QStringLiteral("root DSE: the anonymous bind was refused");
+        return false;
+    }
+
+    QByteArray searchBody = Asn1::octets(0x04, QByteArray()); // base object
+    searchBody.append(Asn1::integer(0x0A, 0));                 // scope: base
+    searchBody.append(Asn1::integer(0x0A, 0));                 // derefAliases: never
+    searchBody.append(Asn1::integer(0x02, 0));                 // sizeLimit
+    searchBody.append(Asn1::integer(0x02, 10));                // timeLimit
+    searchBody.append(Asn1::tlv(0x01, QByteArray(1, '\0')));  // typesOnly: false
+    searchBody.append(Asn1::tlv(0x87, QByteArrayLiteral("objectClass"))); // present
+    QByteArray wanted = Asn1::octets(0x04, QByteArrayLiteral("namingContexts"));
+    searchBody.append(Asn1::sequence(wanted));
+    if (!send(Asn1::tlv(0x63, searchBody), 2)) {
+        if (error)
+            *error = QStringLiteral("root DSE: the search could not be sent");
+        return false;
+    }
+
+    const QString lowered = suffix.toLower();
+    bool done = false;
+    QStringList found;
+    while (!done && readOne(&message)) {
+        if (const Asn1::Element *entry = Asn1::child(message, 0x64)) {
+            // The entry carries one SEQUENCE of PartialAttributes, and each of
+            // those is a SEQUENCE of its own: type, then the SET of values.
+            for (const Asn1::Element *list : Asn1::children(*entry, 0x30))
+            for (const Asn1::Element *attribute : Asn1::children(*list, 0x30)) {
+                const Asn1::Element *type = Asn1::child(*attribute, 0x04);
+                if (!type || Asn1::toString(*type).compare(QLatin1String("namingContexts"),
+                                                           Qt::CaseInsensitive) != 0)
+                    continue;
+                const Asn1::Element *set = Asn1::child(*attribute, 0x31);
+                if (!set)
+                    continue;
+                for (const Asn1::Element *value : Asn1::children(*set, 0x04)) {
+                    const QString dn = Asn1::toString(*value);
+                    const QString dnLower = dn.toLower();
+                    if (dnLower == lowered
+                        || dnLower.endsWith(QLatin1Char(',') + lowered))
+                        found.append(dn);
+                }
+            }
+        }
+        done = Asn1::child(message, 0x65) != nullptr; // SearchResultDone
+    }
+    socket.write(Asn1::sequence(Asn1::integer(0x02, 3) + Asn1::tlv(0x42, QByteArray())));
+    socket.flush();
+    socket.disconnectFromHost();
+
+    for (const QString &dn : found) {
+        if (!contexts->contains(dn, Qt::CaseInsensitive))
+            contexts->append(dn);
+    }
+    return !found.isEmpty();
+}
+
 // The name an ATTID carries, from the schema table both DCs measure against.
 // An id outside it is unnamed, and the caller counts it rather than inventing
 // a name: fifteen hardcoded ids used to leave a pulled account with no mail,
@@ -876,6 +1004,12 @@ bool lookupEndpoint(const QString &host, quint16 epmPort, const QByteArray &ifac
 } // namespace
 
 namespace DrsWire {
+
+bool fetchRootDseNamingContexts(const QString &host, quint16 port, const QString &suffix,
+                                QStringList *contexts, QString *error)
+{
+    return fetchRootDseNamingContextsImpl(host, port, suffix, contexts, error);
+}
 
 QByteArray bindPdu(quint32 callId, const QByteArray &abstractUuid, quint16 major,
                    quint16 minor, const QByteArray &authToken, quint8 authLevel)

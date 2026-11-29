@@ -40,6 +40,16 @@ QByteArray dsBindRequest();
 // Pulls the handle and the call's ErrorCode out of a DsBind reply.
 bool parseDsBindReply(const QByteArray &stub, QByteArray *handle, quint32 *werr);
 
+// The naming contexts the source publishes, read from its root DSE over LDAP
+// (RFC 4512 §5.1). A DC holds more partitions than the three this tree starts
+// with — the DNS application partitions are the two it notices — and a pull
+// that asks only for its own three never learns they exist. Best effort: a
+// source that does not answer leaves the caller's list as it was. Only entries
+// that equal `suffix` or end with it plus a comma are returned, so an unrelated
+// service on the same address cannot add a partition to this pull.
+bool fetchRootDseNamingContexts(const QString &host, quint16 port, const QString &suffix,
+                                QStringList *contexts, QString *error = nullptr);
+
 // DsGetNCChanges (opnum 3) request: a V8 request filtered by USN, asking for
 // the whole naming context under `ncDn`. Only the object half of a cycle is
 // requested (no extended operation), which is what a pull replication uses.

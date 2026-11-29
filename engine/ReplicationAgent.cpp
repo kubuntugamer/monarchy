@@ -186,6 +186,23 @@ int ReplicationAgent::pullOnce(QString *error)
         emit sourceUnresolved(m_host, dialed);
     }
 
+    // A stock DC publishes more partitions than this tree starts with — its DNS
+    // application partitions, which the local root DSE cannot name. Ask the
+    // source's root DSE once, best effort: a source that does not answer over
+    // LDAP leaves the configured list alone rather than failing the pull.
+    if (!m_askedNamingContexts) {
+        m_askedNamingContexts = true;
+        QStringList published = m_ncs;
+        const QString suffix = m_ncs.value(0);
+        if (!suffix.isEmpty()
+            && DrsWire::fetchRootDseNamingContexts(host, 389, suffix, &published)) {
+            for (const QString &dn : published) {
+                if (!m_ncs.contains(dn, Qt::CaseInsensitive))
+                    m_ncs.append(dn);
+            }
+        }
+    }
+
     DrsClient client;
     client.setPeer(host, port);
     client.setEpmPort(m_epmPort);

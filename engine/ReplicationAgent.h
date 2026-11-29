@@ -130,6 +130,9 @@ private:
     // The ATTIDs the source served that this client has no name for, as last
     // reported: a pull names them once rather than on every interval.
     QSet<quint32> m_unnamedReported;
+    // The source's root DSE is asked for its naming contexts once per agent:
+    // the partitions a DC holds do not change between cycles.
+    bool m_askedNamingContexts = false;
 };
 
 #endif // REPLICATIONAGENT_H
