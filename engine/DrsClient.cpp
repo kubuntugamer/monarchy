@@ -217,14 +217,16 @@ QByteArray isoToDrsTime(const QDateTime &time)
 
 // One DSNAME as the reply defers it: the conformant character count precedes
 // the struct, the name characters close it (MS-RPCE §14.3.7.2).
-bool walkDsName(Ndr::Reader *reader, QString *dn)
+bool walkDsName(Ndr::Reader *reader, QString *dn, QUuid *guid = nullptr)
 {
     quint32 count = 0;
     quint32 structLen = 0;
     quint32 sidLen = 0;
     quint32 nameLen = 0;
-    if (!reader->u32(&count) || !reader->u32(&structLen) || !reader->u32(&sidLen)
-        || !reader->skip(16) || !reader->skip(28) || !reader->u32(&nameLen))
+    if (!reader->u32(&count) || !reader->u32(&structLen) || !reader->u32(&sidLen))
+        return false;
+    QByteArray guidBytes;
+    if (!reader->bytes(16, &guidBytes) || !reader->skip(28) || !reader->u32(&nameLen))
         return false;
     if (count > 4096)
         return false;
@@ -233,6 +235,8 @@ bool walkDsName(Ndr::Reader *reader, QString *dn)
         return false;
     reader->align(4);
     *dn = fromUtf16(chars);
+    if (guid)
+        *guid = guidFromBytes(guidBytes);
     return true;
 }
 
@@ -277,9 +281,13 @@ QString dsNameValueToDn(const QByteArray &bytes)
     return plain.contains(QLatin1Char('=')) ? plain : QString();
 }
 
-// One REPLENTINFLIST element: its DN and the attribute values it carries.
+// One REPLENTINFLIST element: its DN, the objectGUID the sender's DSNAME
+// carries, the change stamp from its metadata, and the attribute values it
+// carries.
 struct ChainEntry {
     QString dn;
+    QUuid guid;
+    QString whenChanged;
     QHash<quint32, QList<QByteArray>> values;
 };
 
@@ -359,7 +367,7 @@ bool walkChain(Ndr::Reader *reader, QList<ChainEntry> *entries, int depth = 0)
         return false;
 
     ChainEntry entry;
-    if (!walkDsName(reader, &entry.dn))
+    if (!walkDsName(reader, &entry.dn, &entry.guid))
         return false;
     if (attrCount != 0 && !walkAttrBlock(reader, attrCount, &entry))
         return false;
@@ -372,7 +380,7 @@ bool walkChain(Ndr::Reader *reader, QList<ChainEntry> *entries, int depth = 0)
     // body starts; a fixed four bytes is right for one element and four bytes
     // early for the next. Each entry is dwVersion, a reserved word, the
     // timeChanged FILETIME, the originating DSA GUID and its USN.
-    if (metaDataRef != 0) {
+            if (metaDataRef != 0) {
         quint32 propCount = 0;
         if (!reader->u32(&propCount) || propCount > 4096)
             return false;
@@ -381,10 +389,85 @@ bool walkChain(Ndr::Reader *reader, QList<ChainEntry> *entries, int depth = 0)
         if (!reader->u32(&propMax) || propMax != propCount)
             return false;
         reader->align(8);
-        if (!reader->skip(int(propCount) * 40))
-            return false;
+        // One PROPERTY_META_DATA_EXT per property: dwVersion, the stamp, the
+        // originating DSA and its USN. The stamp is the object's whenChanged,
+        // which this client used to skip — so every pulled object served a
+        // whenCreated and no whenChanged at all.
+        for (quint32 i = 0; i < propCount; ++i) {
+            quint32 version = 0;
+            if (!reader->u32(&version))
+                return false;
+            reader->align(8);
+            QByteArray stamp;
+            if (!reader->bytes(8, &stamp) || !reader->skip(16))
+                return false;
+            reader->align(8);
+            quint64 usn = 0;
+            if (!reader->u64(&usn))
+                return false;
+            if (i == 0)
+                entry.whenChanged = drsTimeToIso(stamp);
+        }
     }
     entries->append(entry);
+    return true;
+}
+
+// The reply's rgValues, which is where a stock DC puts every `member` edge that
+// was not in some object's attribute block. A V6 reply sends REPLVALINF_V1
+// records of a fixed 72 bytes each — the object referent, attrTyp, valLen, the
+// value referent, fIsPresent, then a 48-byte VALUE_META_DATA_EXT_V1 (timeCreated,
+// dwVersion, timeChanged, the originating DSA and its USN) — followed by the two
+// bodies each record points at, in record order: the object's DSNAME, then the
+// value's length and bytes. Reading only the attribute blocks is why a group
+// that arrived with members already on it landed here with none.
+bool walkLinkValues(Ndr::Reader *reader, quint32 count, QList<DrsWire::LinkValue> *links)
+{
+    if (count > 4096)
+        return false;
+    quint32 arrayMax = 0;
+    if (!reader->u32(&arrayMax) || arrayMax != count)
+        return false;
+    reader->align(8);
+    struct Record {
+        quint32 attid = 0;
+        quint32 valLen = 0;
+        bool present = true;
+    };
+    QVector<Record> records;
+    for (quint32 i = 0; i < count; ++i) {
+        quint32 objectRef = 0;
+        quint32 attid = 0;
+        quint32 valLen = 0;
+        quint32 valueRef = 0;
+        quint32 present = 0;
+        if (!reader->u32(&objectRef) || !reader->u32(&attid) || !reader->u32(&valLen)
+            || !reader->u32(&valueRef) || !reader->u32(&present))
+            return false;
+        reader->align(8);
+        if (!reader->skip(48))
+            return false;
+        records.append(Record{attid, valLen, present != 0});
+    }
+    for (const Record &record : records) {
+        QString objectDn;
+        if (!walkDsName(reader, &objectDn))
+            return false;
+        quint32 length = 0;
+        if (!reader->u32(&length) || length != record.valLen || length > (1u << 20))
+            return false;
+        QByteArray blob;
+        if (!reader->bytes(int(length), &blob))
+            return false;
+        reader->align(4);
+        DrsWire::LinkValue link;
+        link.objectDn = objectDn;
+        link.attid = record.attid;
+        link.present = record.present;
+        link.valueDn = dsNameValueToDn(blob);
+        if (!link.valueDn.isEmpty())
+            links->append(link);
+    }
     return true;
 }
 
@@ -421,7 +504,22 @@ QString valueText(quint32 attid, const QByteArray &bytes)
     case 10: // ENUMERATED
         return bytes.size() == 4 ? QString::number(readLe32(bytes, 0)) : QString();
     case 65: // LARGE_INTEGER: eight bytes (pwdLastSet, lastLogonTimestamp)
-        return bytes.size() == 8 ? QString::number(readLe64(bytes, 0)) : QString();
+    {
+        if (bytes.size() != 8)
+            return QString();
+        quint64 value = readLe64(bytes, 0);
+        // pwdLastSet is the one LARGE_INTEGER this store keeps in Unix seconds,
+        // because the password-age arithmetic compares it with the clock; a
+        // stock DC sends it as 100-ns intervals since 1601. Storing the ticks
+        // raw made the LDAP path convert them a second time, and the served
+        // value overflowed into a timestamp in the year 50120.
+        if (attributeName(attid).compare(QLatin1String("pwdLastSet"), Qt::CaseInsensitive) == 0) {
+            constexpr quint64 kEpochOffset = 11644473600ull * 10000000ull;
+            if (value >= kEpochOffset)
+                value = (value - kEpochOffset) / 10000000ull;
+        }
+        return QString::number(value);
+    }
     case 24: // time: seconds since 1601, not 100-ns ticks
         return drsTimeToIso(bytes);
     case 127: // DN: a DSNAME blob, the same shape member travels in
@@ -486,6 +584,14 @@ DirectoryObject toDirectoryObject(const ChainEntry &entry, QSet<quint32> *unname
 {
     DirectoryObject object;
     object.id = entry.dn;
+    // The sender's own objectGUID travels in the entry's DSNAME, and this
+    // client used to skip it: every pulled object was re-identified from its
+    // DN, so the same account had one identity on each DC.
+    if (!entry.guid.isNull())
+        object.attributes.insert(QStringLiteral("objectGUID"),
+                                 entry.guid.toString(QUuid::WithoutBraces));
+    if (!entry.whenChanged.isEmpty())
+        object.attributes.insert(QStringLiteral("whenChanged"), entry.whenChanged);
 
     QString cn;
     QString name;
@@ -954,7 +1060,7 @@ QByteArray updateRefsRequest(const QByteArray &handle, const QString &ncDn,
 
 bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *objects,
                             quint64 *usnHigh, bool *moreData, quint32 *werr,
-                            QSet<quint32> *unnamedAttids)
+                            QSet<quint32> *unnamedAttids, QList<DrsWire::LinkValue> *links)
 {
     if (!objects || !usnHigh || !moreData || !werr)
         return false;
@@ -994,11 +1100,11 @@ bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *obje
         || !reader.u32(&objectsRef) || !reader.u32(&more))
         return false;
     quint32 drsError = 0;
+    quint32 valueCount = 0;
+    quint32 valuesRef = 0;
     if (outVersion == 6) {
         quint32 ncSizeObjects = 0;
         quint32 ncSizeValues = 0;
-        quint32 valueCount = 0;
-        quint32 valuesRef = 0;
         if (!reader.u32(&ncSizeObjects) || !reader.u32(&ncSizeValues)
             || !reader.u32(&valueCount) || !reader.u32(&valuesRef)
             || !reader.u32(&drsError))
@@ -1084,19 +1190,30 @@ bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *obje
     }
 
     objects->clear();
-    if (objectCount == 0)
-        return true;
-    if (objectsRef == 0)
-        return false;
-    QList<ChainEntry> entries;
-    if (!walkChain(&reader, &entries))
-        return false;
-    for (const ChainEntry &entry : entries) {
-        if (entry.dn.isEmpty())
-            continue;
-        objects->append(toDirectoryObject(entry, unnamedAttids));
+    // A cycle can carry linked values and no objects at all — that is what a
+    // membership change on an already-replicated object looks like — so the
+    // value array is read whether or not any object travelled with it.
+    if (objectCount != 0) {
+        if (objectsRef == 0)
+            return false;
+        QList<ChainEntry> entries;
+        if (!walkChain(&reader, &entries))
+            return false;
+        for (const ChainEntry &entry : entries) {
+            if (entry.dn.isEmpty())
+                continue;
+            objects->append(toDirectoryObject(entry, unnamedAttids));
+        }
+        if (objects->size() != int(objectCount))
+            return false;
     }
-    return objects->size() == int(objectCount);
+    if (valueCount != 0) {
+        if (valuesRef == 0 || !links)
+            return false;
+        if (!walkLinkValues(&reader, valueCount, links))
+            return false;
+    }
+    return true;
 }
 
 } // namespace DrsWire
@@ -1569,7 +1686,8 @@ bool DrsClient::dsUnbind(QString *error)
 
 bool DrsClient::getNCChanges(const QString &ncDn, quint64 fromUsn,
                              QList<DirectoryObject> *objects, quint64 *usnHigh,
-                             bool *moreData, QString *error, QSet<quint32> *unnamedAttids)
+                             bool *moreData, QString *error, QSet<quint32> *unnamedAttids,
+                             QList<DrsWire::LinkValue> *links)
 {
     if (m_handle.isEmpty()) {
         if (error)
@@ -1583,7 +1701,7 @@ bool DrsClient::getNCChanges(const QString &ncDn, quint64 fromUsn,
         return false;
     quint32 werr = 0;
     if (!DrsWire::parseGetNCChangesReply(reply, objects, usnHigh, moreData, &werr,
-                                         unnamedAttids)) {
+                                         unnamedAttids, links)) {
         if (error)
             *error = QStringLiteral("GetNCChanges reply could not be parsed");
         return false;

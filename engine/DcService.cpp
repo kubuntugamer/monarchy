@@ -1310,8 +1310,10 @@ bool DcService::start(const QString &dcDir)
         }
         m_replicationAgent->setNamingContexts(namingContexts);
     }
-    m_replicationAgent->setSink([this](const QList<DirectoryObject> &objects) {
-        return m_ldapServer->applyReplication(objects);
+    m_replicationAgent->setSink([this](const QList<DirectoryObject> &objects,
+                                       const QList<DrsWire::LinkValue> &links) {
+        return m_ldapServer->applyReplication(objects)
+            + m_ldapServer->applyReplicationLinks(links);
     });
     connect(m_replicationAgent, &ReplicationAgent::pulled, this,
             [this](const QString &summary) { emit statusMessage(summary); });

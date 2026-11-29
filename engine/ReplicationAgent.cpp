@@ -216,14 +216,15 @@ int ReplicationAgent::pullOnce(QString *error)
         bool moreData = true;
         while (moreData && cycles < 1000) {
             QList<DirectoryObject> objects;
+            QList<DrsWire::LinkValue> links;
             quint64 usnHigh = 0;
             QString cycleError;
             if (!client.getNCChanges(nc, from, &objects, &usnHigh, &moreData, &cycleError,
-                                     &unnamed)) {
+                                     &unnamed, &links)) {
                 client.close();
                 return fail(cycleError);
             }
-            applied += m_sink(objects);
+            applied += m_sink(objects, links);
             // The cursor moves over this cycle's high-water mark only after the
             // store has taken it.
             from = usnHigh;

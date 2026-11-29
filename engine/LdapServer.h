@@ -18,6 +18,7 @@
 
 #include <functional>
 
+#include "DrsClient.h"
 #include "Ntlm.h"
 #include "Pac.h"
 #include "resultsmodel.h"
@@ -150,6 +151,11 @@ public:
     // applying the same cycle twice changes nothing the second time. The root
     // DSE is derived, so it is never applied. Returns the objects acted on.
     int applyReplication(const QList<DirectoryObject> &incoming);
+    // Applies the membership edges a cycle carried outside any object's
+    // attribute block (the reply's rgValues): `member` names the group, the
+    // attribute and the member, so a group that arrives with members already on
+    // it keeps them. Returns the edges acted on.
+    int applyReplicationLinks(const QList<DrsWire::LinkValue> &links);
     // Creates an account the way SAMR does: allocates the next relative id in
     // this domain's SID space, stamps objectSid, and stores the object. Refuses
     // a duplicate sAMAccountName so name-to-RID stays a function.

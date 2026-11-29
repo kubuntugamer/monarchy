@@ -405,9 +405,15 @@ QList<QByteArray> encodeAttributeValues(quint32 attid, const QString &text)
         case 65: // LARGE_INTEGER
         {
             bool ok = false;
-            const quint64 value = part.toULongLong(&ok);
+            quint64 value = part.toULongLong(&ok);
             if (!ok)
                 return {};
+            // pwdLastSet is held in Unix seconds here and travels as 100-ns
+            // intervals since 1601; sending the stored number raw served the
+            // seconds count as ticks, which a partner reads as 1601-01-01.
+            if (attid == Drs::attributeIdForName(QStringLiteral("pwdLastSet"))
+                && value > 0)
+                value = value * 10000000ull + 11644473600ull * 10000000ull;
             QByteArray bytes;
             putLe64(bytes, value);
             out.append(bytes);

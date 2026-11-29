@@ -16,6 +16,7 @@
 
 #include <functional>
 
+#include "DrsClient.h"
 #include "resultsmodel.h"
 
 // The DRA half of a pull: what a DC runs to take changes from a partner on its
@@ -28,9 +29,12 @@ class ReplicationAgent : public QObject
     Q_OBJECT
 
 public:
-    // Applies one cycle's objects to the local store and returns how many it
-    // acted on; LdapServer::applyReplication is this tree's implementation.
-    using Sink = std::function<int(const QList<DirectoryObject> &)>;
+    // Applies one cycle's objects, and the membership edges the reply carried
+    // outside any attribute block, to the local store and returns how many it
+    // acted on. LdapServer::applyReplication and applyReplicationLinks are this
+    // tree's implementation.
+    using Sink = std::function<int(const QList<DirectoryObject> &,
+                                   const QList<DrsWire::LinkValue> &)>;
 
     explicit ReplicationAgent(QObject *parent = nullptr);
 

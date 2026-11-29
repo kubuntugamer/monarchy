@@ -1016,6 +1016,91 @@ private slots:
         QCOMPARE(maxOffsets.size(), 2);
     }
 
+    // A stock DC does not put a group's members in the group's attribute block:
+    // it sends them as rgValues entries that name the group, the attribute and
+    // one member each. Reading only attribute blocks left every group that
+    // arrived with members already on it with none, so the shape is pinned here:
+    // a 72-byte REPLVALINF_V1 record, then the object's DSNAME and the value.
+    void aLinkedValueNamesTheGroupAndTheMember()
+    {
+        const QString group = QStringLiteral("CN=Nostromo Crew,CN=Users,DC=cyberdyne,DC=lan");
+        const QString member = QStringLiteral("CN=Ellen Ripley,CN=Users,DC=cyberdyne,DC=lan");
+
+        // An attribute value's DSNAME: its own total length, SidLen, the GUID,
+        // the 28-byte SID slot, NameLen and the characters with a terminator.
+        const auto attributeDsName = [](const QString &dn) {
+            QByteArray out;
+            appendU32(out, 0); // total, patched below
+            appendU32(out, 0); // SidLen
+            out.append(QByteArray(16 + 28, '\0'));
+            appendU32(out, quint32(dn.size()));
+            out.append(wideString(dn));
+            out.append(QByteArray(2, '\0')); // the terminator
+            while (out.size() % 4 != 0)
+                out.append('\0');
+            QByteArray total;
+            appendU32(total, quint32(out.size()));
+            total.append(out.mid(4));
+            return total;
+        };
+
+        QByteArray stub;
+        appendU32(stub, 6); // pdwOutVersion
+        appendU32(stub, 6); // union tag: DRS_MSG_GETCHGREPLY_V6
+        stub.append(QByteArray(32, '\0')); // uuidDsaObjSrc, uuidInvocIdSrc
+        appendU32(stub, 0);                // pNC: none
+        for (int i = 0; i < 3; ++i) {      // usnvecFrom echoes the request
+            while (stub.size() % 8 != 0)
+                stub.append('\0');
+            stub.append(QByteArray(8, '\0'));
+        }
+        stub.append(QByteArray(24, '\0')); // usnTo, reserved, usnHighProp
+        appendU32(stub, 0); // pUpToDateVecSrc: none
+        appendU32(stub, 0); // PrefixTableSrc: no entries
+        appendU32(stub, 0);
+        appendU32(stub, 0); // ulExtendedRet
+        appendU32(stub, 0); // cNumObjects: objects travel nowhere else
+        appendU32(stub, 0); // cNumBytes
+        appendU32(stub, 0); // pObjects: none
+        appendU32(stub, 0); // fMoreData
+        appendU32(stub, 0); // cNumNcSizeObjects
+        appendU32(stub, 0); // cNumNcSizeValues
+        appendU32(stub, 1); // cNumValues
+        appendU32(stub, 1); // rgValues: present
+        appendU32(stub, 0); // dwDRSError
+
+        const QByteArray value = attributeDsName(member);
+        appendU32(stub, 0); // the prefix table's own count: no entries
+        appendU32(stub, 1); // the array's own count
+        while (stub.size() % 8 != 0)
+            stub.append('\0');
+        appendU32(stub, 0x00020000u);       // pObject referent
+        appendU32(stub, 0x0000001fu);       // attrTyp: member
+        appendU32(stub, quint32(value.size())); // Aval.valLen
+        appendU32(stub, 0x00020004u);       // Aval.pVal referent
+        appendU32(stub, 1);                 // fIsPresent
+        while (stub.size() % 8 != 0)
+            stub.append('\0');
+        stub.append(QByteArray(48, '\0')); // VALUE_META_DATA_EXT_V1
+        appendDsName(stub, group);         // the object's DSNAME
+        appendU32(stub, quint32(value.size()));
+        stub.append(value);
+
+        QList<DirectoryObject> objects;
+        QList<DrsWire::LinkValue> links;
+        quint64 usnHigh = 0;
+        bool moreData = true;
+        quint32 werr = 1;
+        QVERIFY(DrsWire::parseGetNCChangesReply(stub, &objects, &usnHigh, &moreData, &werr,
+                                                nullptr, &links));
+        QCOMPARE(werr, quint32(0));
+        QCOMPARE(links.size(), 1);
+        QCOMPARE(links.at(0).objectDn, group);
+        QCOMPARE(links.at(0).valueDn, member);
+        QCOMPARE(links.at(0).attid, quint32(0x1f));
+        QVERIFY(links.at(0).present);
+    }
+
     // pUpToDateVecSrc is optional: Samba 4.24.7 answered the Configuration NC
     // with a NULL referent and wrote no vector at all, leaving the prefix table
     // directly behind the fixed part. Our reader refused the reply instead of
@@ -1292,7 +1377,8 @@ private slots:
         ReplicationAgent agent;
         agent.setSource(QStringLiteral("127.0.0.1"), peer.port());
         agent.setNamingContext(kBaseDn);
-        agent.setSink([&target](const QList<DirectoryObject> &objects) {
+        agent.setSink([&target](const QList<DirectoryObject> &objects,
+                            const QList<DrsWire::LinkValue> &) {
             return target.applyReplication(objects);
         });
 
@@ -1346,7 +1432,8 @@ private slots:
         ReplicationAgent agent;
         agent.setSource(QStringLiteral("127.0.0.1"), peer.port());
         agent.setNamingContexts({kBaseDn, configDn});
-        agent.setSink([&target](const QList<DirectoryObject> &pulled) {
+        agent.setSink([&target](const QList<DirectoryObject> &pulled,
+                            const QList<DrsWire::LinkValue> &) {
             return target.applyReplication(pulled);
         });
 
@@ -1381,7 +1468,8 @@ private slots:
         ReplicationAgent agent;
         agent.setSource(QStringLiteral("127.0.0.1"), peer.port());
         agent.setNamingContext(kBaseDn);
-        agent.setSink([&target](const QList<DirectoryObject> &objects) {
+        agent.setSink([&target](const QList<DirectoryObject> &objects,
+                            const QList<DrsWire::LinkValue> &) {
             return target.applyReplication(objects);
         });
         const QUuid dsa = QUuid::fromString(QStringLiteral("00112233-4455-6677-8899-aabbccddeeff"));
@@ -1493,7 +1581,8 @@ private slots:
         ReplicationAgent agent;
         agent.setSource(QStringLiteral("127.0.0.1"), peer.port());
         agent.setNamingContext(kBaseDn);
-        agent.setSink([&target](const QList<DirectoryObject> &objects) {
+        agent.setSink([&target](const QList<DirectoryObject> &objects,
+                            const QList<DrsWire::LinkValue> &) {
             return target.applyReplication(objects);
         });
 
@@ -1548,7 +1637,8 @@ private slots:
         ReplicationAgent agent;
         agent.setSource(QStringLiteral("127.0.0.1"), peer.port());
         agent.setNamingContext(kBaseDn);
-        agent.setSink([&target](const QList<DirectoryObject> &objects) {
+        agent.setSink([&target](const QList<DirectoryObject> &objects,
+                            const QList<DrsWire::LinkValue> &) {
             return target.applyReplication(objects);
         });
 
@@ -1599,7 +1689,8 @@ private slots:
         agent.setSource(QStringLiteral("dc1.two.example.invalid"), 0);
         agent.setFallbackSource(QStringLiteral("127.0.0.1"), peer.port());
         agent.setNamingContext(kBaseDn);
-        agent.setSink([&target](const QList<DirectoryObject> &objects) {
+        agent.setSink([&target](const QList<DirectoryObject> &objects,
+                            const QList<DrsWire::LinkValue> &) {
             return target.applyReplication(objects);
         });
 

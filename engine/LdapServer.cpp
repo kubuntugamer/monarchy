@@ -4,6 +4,7 @@
 #include "LdapServer.h"
 
 #include "Asn1.h"
+#include "Drs.h"
 #include "Gss.h"
 #include "ObjectGuid.h"
 #include "Kdc.h"
@@ -1695,6 +1696,50 @@ int LdapServer::applyReplication(const QList<DirectoryObject> &incoming)
     }
     normalizeMembership();
     ensureRootDse();
+    return applied;
+}
+
+int LdapServer::applyReplicationLinks(const QList<DrsWire::LinkValue> &links)
+{
+    if (links.isEmpty())
+        return 0;
+    int applied = 0;
+    for (const DrsWire::LinkValue &link : links) {
+        // Only membership travels this way today, and only `member` has a place
+        // to go: memberOf is derived from the groups that list an object.
+        if (link.attid != Drs::attributeIdForName(QStringLiteral("member")))
+            continue;
+        DirectoryObject *group = nullptr;
+        for (DirectoryObject &candidate : m_objects) {
+            if (candidate.id.compare(link.objectDn, Qt::CaseInsensitive) == 0) {
+                group = &candidate;
+                break;
+            }
+        }
+        if (!group)
+            continue; // the group has not arrived in this pull yet
+        const int existing = [&group, &link]() {
+            for (int i = 0; i < group->members.size(); ++i) {
+                if (group->members.at(i).compare(link.valueDn, Qt::CaseInsensitive) == 0)
+                    return i;
+            }
+            return -1;
+        }();
+        if (link.present) {
+            if (existing >= 0)
+                continue;
+            group->members.append(link.valueDn);
+        } else {
+            if (existing < 0)
+                continue;
+            group->members.removeAt(existing);
+        }
+        group->attributes.insert(QStringLiteral("uSNChanged"),
+                                 QString::number(nextUsn()));
+        ++applied;
+    }
+    if (applied > 0)
+        normalizeMembership();
     return applied;
 }
 

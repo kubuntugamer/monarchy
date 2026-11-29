@@ -46,6 +46,18 @@ bool parseDsBindReply(const QByteArray &stub, QByteArray *handle, quint32 *werr)
 QByteArray getNCChangesRequest(const QByteArray &handle, const QString &ncDn,
                                quint64 fromUsn, quint32 maxObjects);
 
+// One linked value from a reply's rgValues: a membership edge that is not in
+// any object's attribute block. A stock DC sends `member` this way — the value
+// names the group, the attribute and the member, not the group's whole list —
+// so a client that reads only attribute blocks loses every group that arrived
+// with members already on it.
+struct LinkValue {
+    QString objectDn; // the object whose attribute holds the link
+    quint32 attid = 0;
+    QString valueDn;
+    bool present = true; // FALSE is a link that was deleted from the attribute
+};
+
 // Decodes a V6 GetNCChanges reply into the objects it carries, reports the
 // cursor the reply advances (the USN to ask from next time) and whether the
 // server still holds changes this cycle did not fit.
@@ -53,9 +65,11 @@ QByteArray getNCChangesRequest(const QByteArray &handle, const QString &ncDn,
 // client has no name for: those values are dropped, and a pull that drops them
 // silently leaves a partner's accounts without the attributes this side never
 // learned to name.
+// `links`, when given, receives the reply's linked values.
 bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *objects,
                             quint64 *usnHigh, bool *moreData, quint32 *werr,
-                            QSet<quint32> *unnamedAttids = nullptr);
+                            QSet<quint32> *unnamedAttids = nullptr,
+                            QList<LinkValue> *links = nullptr);
 
 // DRS_ADD_REF | DRS_DEL_REF | DRS_WRIT_REP: what a join puts in
 // DsReplicaUpdateRefs, and what makes the reference the source keeps an active
@@ -117,7 +131,8 @@ public:
     bool getNCChanges(const QString &ncDn, quint64 fromUsn,
                       QList<DirectoryObject> *objects, quint64 *usnHigh,
                       bool *moreData, QString *error = nullptr,
-                      QSet<quint32> *unnamedAttids = nullptr);
+                      QSet<quint32> *unnamedAttids = nullptr,
+                      QList<DrsWire::LinkValue> *links = nullptr);
 
     // DsReplicaUpdateRefs (4): tell the peer that this DSA, named by `destDsa`
     // and the `destDsaName` that resolves to it, replicates `ncDn` from it.
