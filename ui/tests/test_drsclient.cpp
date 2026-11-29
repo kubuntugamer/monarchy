@@ -748,14 +748,14 @@ private slots:
         appendU32(stub, 0);           // pNextEntInf: the last element
         appendU32(stub, 0x00020040u); // pName
         appendU32(stub, 1);           // ulFlags: ENTINF_FROM_MASTER
-        appendU32(stub, 2);           // AttrBlock.attrCount
+        appendU32(stub, 3);           // AttrBlock.attrCount
         appendU32(stub, 0x00020044u); // pAttr
         appendU32(stub, 1);           // fIsNCPrefix
         appendU32(stub, 0);           // pParentGuid: none
         appendU32(stub, 0);           // pMetaDataExt: none
         appendDsName(stub, kBaseDn);
 
-        appendU32(stub, 2); // the deferred array's max_count
+        appendU32(stub, 3); // the deferred array's max_count
         appendU32(stub, 0x00090037u); // a value-less attribute
         appendU32(stub, 0);           // valCount
         const int nullReferent = stub.size();
@@ -763,21 +763,43 @@ private slots:
         appendU32(stub, 3);           // cn
         appendU32(stub, 1);           // valCount
         appendU32(stub, 0x00020048u); // pAVal
+        // An ATTID this client has no name for, carrying a value: the value is
+        // dropped, and that is what the pull has to be able to report.
+        appendU32(stub, 0x00090042u);
+        appendU32(stub, 1);           // valCount
+        appendU32(stub, 0x00020050u); // pAVal
         appendU32(stub, 1);           // ATTRVAL_ARRAY.max_count
         const QByteArray cn = Ndr::utf16le(kBaseDn);
         appendU32(stub, quint32(cn.size()));
         appendU32(stub, 0x0002004cu); // pVal
         appendU32(stub, quint32(cn.size())); // PBYTE_ARRAY.max_count
         stub.append(cn);
+        // A value leaf opens on a four-byte boundary, so the next array does
+        // too; the reader aligns here and would otherwise be read two bytes
+        // into the count that follows.
+        while (stub.size() % 4 != 0)
+            stub.append('\0');
+        appendU32(stub, 1);           // the unnamed attribute's ATTRVAL_ARRAY
+        appendU32(stub, 4);
+        appendU32(stub, 0x00020054u);
+        appendU32(stub, 4);           // PBYTE_ARRAY.max_count
+        stub.append("mail");
 
         QList<DirectoryObject> objects;
         quint64 usnHigh = 0;
         bool moreData = true;
         quint32 werr = 1;
-        QVERIFY(DrsWire::parseGetNCChangesReply(stub, &objects, &usnHigh, &moreData, &werr));
+        QSet<quint32> unnamed;
+        QVERIFY(DrsWire::parseGetNCChangesReply(stub, &objects, &usnHigh, &moreData, &werr,
+                                                &unnamed));
         QCOMPARE(objects.size(), 1);
         QCOMPARE(objects.at(0).id, kBaseDn);
         QCOMPARE(objects.at(0).attributes.value(QStringLiteral("cn")), kBaseDn);
+        // Only an ATTID that carried a value loses something; the value-less
+        // 0x00090037 drops nothing and is not reported.
+        QCOMPARE(unnamed.size(), 1);
+        QVERIFY(unnamed.contains(0x00090042u));
+        QVERIFY(!unnamed.contains(0x00000003u)); // cn is named, not dropped
 
         // A non-null referent on a zero count would be a body the reader still
         // has to find, so it is refused rather than left unread.

@@ -9,6 +9,7 @@
 #include <QHash>
 #include <QList>
 #include <QObject>
+#include <QSet>
 #include <QUuid>
 #include <QString>
 #include <QStringList>
@@ -122,6 +123,9 @@ private:
     QString m_dsaName;
     bool m_registrationSet = false;
     bool m_registered = false;
+    // The ATTIDs the source served that this client has no name for, as last
+    // reported: a pull names them once rather than on every interval.
+    QSet<quint32> m_unnamedReported;
 };
 
 #endif // REPLICATIONAGENT_H

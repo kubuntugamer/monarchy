@@ -7,6 +7,7 @@
 #include <QByteArray>
 #include <QList>
 #include <QObject>
+#include <QSet>
 #include <QString>
 
 #include "Ntlm.h"
@@ -48,8 +49,13 @@ QByteArray getNCChangesRequest(const QByteArray &handle, const QString &ncDn,
 // Decodes a V6 GetNCChanges reply into the objects it carries, reports the
 // cursor the reply advances (the USN to ask from next time) and whether the
 // server still holds changes this cycle did not fit.
+// `unnamedAttids`, when given, receives every ATTID the reply carried that this
+// client has no name for: those values are dropped, and a pull that drops them
+// silently leaves a partner's accounts without the attributes this side never
+// learned to name.
 bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *objects,
-                            quint64 *usnHigh, bool *moreData, quint32 *werr);
+                            quint64 *usnHigh, bool *moreData, quint32 *werr,
+                            QSet<quint32> *unnamedAttids = nullptr);
 
 // DRS_ADD_REF | DRS_DEL_REF | DRS_WRIT_REP: what a join puts in
 // DsReplicaUpdateRefs, and what makes the reference the source keeps an active
@@ -110,7 +116,8 @@ public:
     // LdapServer::applyReplication and asks again while `moreData` is true.
     bool getNCChanges(const QString &ncDn, quint64 fromUsn,
                       QList<DirectoryObject> *objects, quint64 *usnHigh,
-                      bool *moreData, QString *error = nullptr);
+                      bool *moreData, QString *error = nullptr,
+                      QSet<quint32> *unnamedAttids = nullptr);
 
     // DsReplicaUpdateRefs (4): tell the peer that this DSA, named by `destDsa`
     // and the `destDsaName` that resolves to it, replicates `ncDn` from it.

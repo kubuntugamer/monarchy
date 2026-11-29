@@ -9,6 +9,8 @@
 #include <QHostInfo>
 #include <QTimeZone>
 
+#include <algorithm>
+
 namespace {
 
 // The slot a REPLTIMES bit addresses: 15-minute units counted from Sunday
@@ -204,6 +206,9 @@ int ReplicationAgent::pullOnce(QString *error)
 
     int applied = 0;
     quint32 cycles = 0;
+    // Every ATTID this client cannot name is a value it drops, so the pull
+    // reports them rather than losing them in silence.
+    QSet<quint32> unnamed;
     // One bind serves every naming context: they are the same DSA, and the
     // cursor that matters is per NC because each numbers its own changes.
     for (const QString &nc : m_ncs) {
@@ -213,7 +218,8 @@ int ReplicationAgent::pullOnce(QString *error)
             QList<DirectoryObject> objects;
             quint64 usnHigh = 0;
             QString cycleError;
-            if (!client.getNCChanges(nc, from, &objects, &usnHigh, &moreData, &cycleError)) {
+            if (!client.getNCChanges(nc, from, &objects, &usnHigh, &moreData, &cycleError,
+                                     &unnamed)) {
                 client.close();
                 return fail(cycleError);
             }
@@ -261,10 +267,23 @@ int ReplicationAgent::pullOnce(QString *error)
     client.dsUnbind();
     client.close();
 
-    emit pulled(QStringLiteral("pulled %1 object(s) from %2 in %3 cycle(s) over %4 naming context(s)")
-                    .arg(applied)
-                    .arg(dialed)
-                    .arg(cycles)
-                    .arg(m_ncs.size()));
+    QString summary = QStringLiteral("pulled %1 object(s) from %2 in %3 cycle(s) over %4 naming "
+                                     "context(s)")
+                          .arg(applied)
+                          .arg(dialed)
+                          .arg(cycles)
+                          .arg(m_ncs.size());
+    if (unnamed != m_unnamedReported) {
+        m_unnamedReported = unnamed;
+        summary.append(QStringLiteral("; left %1 ATTID(s) unnamed").arg(unnamed.size()));
+        QList<quint32> sorted = unnamed.values();
+        std::sort(sorted.begin(), sorted.end());
+        QStringList named;
+        for (quint32 attid : sorted)
+            named.append(QStringLiteral("0x%1").arg(attid, 8, 16, QLatin1Char('0')));
+        if (!named.isEmpty())
+            summary.append(QStringLiteral(": ") + named.join(QLatin1Char(' ')));
+    }
+    emit pulled(summary);
     return applied;
 }

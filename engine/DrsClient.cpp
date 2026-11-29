@@ -431,7 +431,7 @@ QString displayTypeFromClass(const QString &objectClass)
     return capitalized;
 }
 
-DirectoryObject toDirectoryObject(const ChainEntry &entry)
+DirectoryObject toDirectoryObject(const ChainEntry &entry, QSet<quint32> *unnamed)
 {
     DirectoryObject object;
     object.id = entry.dn;
@@ -478,8 +478,15 @@ DirectoryObject toDirectoryObject(const ChainEntry &entry)
             continue;
         }
         const QString attribute = attributeName(attid);
-        if (attribute.isEmpty() || text.isEmpty())
-            continue; // an ATTID without a name is not turned into one
+        if (attribute.isEmpty() || text.isEmpty()) {
+            // An ATTID without a name is not turned into one, and the value is
+            // dropped: enough of those and a pulled account has no mail, no sn
+            // and no pwdLastSet, with nothing said about it. The caller can ask
+            // for the set, so a pull can report what it left behind.
+            if (attribute.isEmpty() && unnamed)
+                unnamed->insert(attid);
+            continue;
+        }
         object.attributes.insert(attribute, text);
         if (attid == kAttidCn)
             cn = text;
@@ -865,7 +872,8 @@ QByteArray updateRefsRequest(const QByteArray &handle, const QString &ncDn,
 }
 
 bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *objects,
-                            quint64 *usnHigh, bool *moreData, quint32 *werr)
+                            quint64 *usnHigh, bool *moreData, quint32 *werr,
+                            QSet<quint32> *unnamedAttids)
 {
     if (!objects || !usnHigh || !moreData || !werr)
         return false;
@@ -1005,7 +1013,7 @@ bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *obje
     for (const ChainEntry &entry : entries) {
         if (entry.dn.isEmpty())
             continue;
-        objects->append(toDirectoryObject(entry));
+        objects->append(toDirectoryObject(entry, unnamedAttids));
     }
     return objects->size() == int(objectCount);
 }
@@ -1480,7 +1488,7 @@ bool DrsClient::dsUnbind(QString *error)
 
 bool DrsClient::getNCChanges(const QString &ncDn, quint64 fromUsn,
                              QList<DirectoryObject> *objects, quint64 *usnHigh,
-                             bool *moreData, QString *error)
+                             bool *moreData, QString *error, QSet<quint32> *unnamedAttids)
 {
     if (m_handle.isEmpty()) {
         if (error)
@@ -1493,7 +1501,8 @@ bool DrsClient::getNCChanges(const QString &ncDn, quint64 fromUsn,
                       error))
         return false;
     quint32 werr = 0;
-    if (!DrsWire::parseGetNCChangesReply(reply, objects, usnHigh, moreData, &werr)) {
+    if (!DrsWire::parseGetNCChangesReply(reply, objects, usnHigh, moreData, &werr,
+                                         unnamedAttids)) {
         if (error)
             *error = QStringLiteral("GetNCChanges reply could not be parsed");
         return false;
