@@ -10,8 +10,12 @@
 
 #include <QtTest>
 
+#include <QDate>
+#include <QDateTime>
 #include <QHash>
 #include <QHostAddress>
+#include <QTime>
+#include <QTimeZone>
 
 #include <optional>
 #include <QMutex>
@@ -1081,7 +1085,18 @@ private slots:
         appendU32(stub, 1);                 // fIsPresent
         while (stub.size() % 8 != 0)
             stub.append('\0');
-        stub.append(QByteArray(48, '\0')); // VALUE_META_DATA_EXT_V1
+        // VALUE_META_DATA_EXT_V1, with the link's own timeChanged in place:
+        // timeCreated, dwVersion and padding, then timeChanged as 100-ns ticks
+        // since 1601 — a link update does not move uSNChanged, so this stamp is
+        // the only record of when the group last changed.
+        QByteArray meta(48, '\0');
+        const qint64 changedSeconds =
+            QDateTime(QDate(2026, 11, 29), QTime(20, 18, 10), QTimeZone::UTC)
+                .toSecsSinceEpoch();
+        const quint64 changedTicks = quint64(changedSeconds + 11644473600LL) * 10000000ULL;
+        for (int i = 0; i < 8; ++i)
+            meta[16 + i] = char((changedTicks >> (8 * i)) & 0xff);
+        stub.append(meta);
         appendDsName(stub, group);         // the object's DSNAME
         appendU32(stub, quint32(value.size()));
         stub.append(value);
@@ -1099,6 +1114,7 @@ private slots:
         QCOMPARE(links.at(0).valueDn, member);
         QCOMPARE(links.at(0).attid, quint32(0x1f));
         QVERIFY(links.at(0).present);
+        QCOMPARE(links.at(0).whenChanged, QStringLiteral("2026-11-29T20:18:10Z"));
     }
 
     // pUpToDateVecSrc is optional: Samba 4.24.7 answered the Configuration NC

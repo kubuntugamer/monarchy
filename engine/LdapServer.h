@@ -135,7 +135,13 @@ public:
     void addObject(const DirectoryObject &o) {
         DirectoryObject obj = o;
         obj.attributes.insert(QStringLiteral("uSNChanged"), QString::number(nextUsn()));
-        obj.attributes.insert(QStringLiteral("whenCreated"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+        const QString now = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+        obj.attributes.insert(QStringLiteral("whenCreated"), now);
+        // Every object AD serves carries whenChanged, including the ones this
+        // store seeds for itself: a change-tracking consumer that reads a
+        // seeded object — a group with no partner-side twin — had nothing.
+        if (!obj.attributes.contains(QStringLiteral("whenChanged")))
+            obj.attributes.insert(QStringLiteral("whenChanged"), now);
         m_objects.append(obj);
         normalizeMembership();
         ensureRootDse();

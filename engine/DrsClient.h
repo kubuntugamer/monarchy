@@ -66,6 +66,10 @@ struct LinkValue {
     quint32 attid = 0;
     QString valueDn;
     bool present = true; // FALSE is a link that was deleted from the attribute
+    // The record's own timeChanged, as ISO. A pure link update does not move the
+    // object's uSNChanged, so the object is not re-sent and this stamp is the
+    // only news of it; the object's whenChanged has to take this value.
+    QString whenChanged;
 };
 
 // Decodes a V6 GetNCChanges reply into the objects it carries, reports the

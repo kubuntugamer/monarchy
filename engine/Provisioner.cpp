@@ -92,6 +92,10 @@ struct DomainBuilder {
         object.container = container;
         object.attributes.insert(QStringLiteral("distinguishedName"), dn);
         object.attributes.insert(QStringLiteral("whenCreated"), whenCreated);
+        // AD stamps every object with both, including an object that exists only
+        // on this DC (a seeded group no partner has a copy of). Without it a
+        // change-tracking consumer read the object with no last-change time.
+        object.attributes.insert(QStringLiteral("whenChanged"), whenCreated);
         object.attributes.insert(QStringLiteral("uSNChanged"), QString::number(++usn));
         objects.append(object);
         return objects.last();

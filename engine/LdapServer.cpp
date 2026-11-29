@@ -1012,6 +1012,19 @@ quint16 LdapServer::serverPort() const { return m_server ? m_server->serverPort(
 void LdapServer::setObjects(const QList<DirectoryObject> &objects) {
     m_objects = objects;
     m_tombstones.clear();
+    // A store written before every object carried whenChanged still serves
+    // objects without one. AD stamps all of them, so fill it from whenCreated —
+    // the object has not changed since it was written — rather than serve a
+    // change-tracking consumer an object with no last-change time.
+    for (DirectoryObject &object : m_objects) {
+        if (!object.attributes.contains(QStringLiteral("whenChanged"))) {
+            const QString created = object.attributes.value(QStringLiteral("whenCreated"));
+            object.attributes.insert(QStringLiteral("whenChanged"),
+                                     created.isEmpty()
+                                         ? QDateTime::currentDateTimeUtc().toString(Qt::ISODate)
+                                         : created);
+        }
+    }
     // uSNChanged has to keep moving forward across a restart. The counter lives
     // in memory, so a store that already holds USNs up to 1031 would otherwise
     // hand the next object 1001: a replication partner whose cursor is already
@@ -1749,6 +1762,17 @@ int LdapServer::applyReplicationLinks(const QList<DrsWire::LinkValue> &links)
         }
         if (!group)
             continue; // the group has not arrived in this pull yet
+        // The stamp moves whether or not this cycle changes the membership here:
+        // the link record is re-sent with every cycle that carries the attribute,
+        // and an object block resends this group with its old property metadata
+        // long after a membership change. Taking the newest link stamp, always,
+        // is what makes whenChanged the last change and not the last property
+        // change.
+        const QString current = group->attributes.value(QStringLiteral("whenChanged"));
+        if (!link.whenChanged.isEmpty()
+            && (current.isEmpty() || link.whenChanged > current)) {
+            group->attributes.insert(QStringLiteral("whenChanged"), link.whenChanged);
+        }
         const int existing = [&group, &link]() {
             for (int i = 0; i < group->members.size(); ++i) {
                 if (group->members.at(i).compare(link.valueDn, Qt::CaseInsensitive) == 0)

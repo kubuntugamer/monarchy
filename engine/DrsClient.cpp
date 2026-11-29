@@ -466,6 +466,7 @@ bool walkLinkValues(Ndr::Reader *reader, quint32 count, QList<DrsWire::LinkValue
         quint32 attid = 0;
         quint32 valLen = 0;
         bool present = true;
+        QString whenChanged;
     };
     QVector<Record> records;
     for (quint32 i = 0; i < count; ++i) {
@@ -478,9 +479,13 @@ bool walkLinkValues(Ndr::Reader *reader, quint32 count, QList<DrsWire::LinkValue
             || !reader->u32(&valueRef) || !reader->u32(&present))
             return false;
         reader->align(8);
-        if (!reader->skip(48))
+        // VALUE_META_DATA_EXT_V1: timeCreated (8), dwVersion (4) and its padding,
+        // timeChanged (8), the originating DSA's GUID (16) and its USN (8).
+        QByteArray meta;
+        if (!reader->bytes(48, &meta))
             return false;
-        records.append(Record{attid, valLen, present != 0});
+        records.append(Record{attid, valLen, present != 0,
+                              drsMetaTicksToIso(readLe64(meta, 16))});
     }
     for (const Record &record : records) {
         QString objectDn;
@@ -498,6 +503,7 @@ bool walkLinkValues(Ndr::Reader *reader, quint32 count, QList<DrsWire::LinkValue
         link.attid = record.attid;
         link.present = record.present;
         link.valueDn = dsNameValueToDn(blob);
+        link.whenChanged = record.whenChanged;
         if (!link.valueDn.isEmpty())
             links->append(link);
     }
