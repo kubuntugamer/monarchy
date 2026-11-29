@@ -658,6 +658,134 @@ private slots:
                                                 &werr));
     }
 
+    // Samba 4.24.7 put 227 chain elements in one reply: every header
+    // contiguous at 32 bytes from 1392, then every body from 8656. The walk
+    // nested once per element and refused at depth 65, so it never read a
+    // body of that reply. 200 elements is enough to pin the cap.
+    void aChainLongerThanSixtyFourElementsParses()
+    {
+        QList<DirectoryObject> many{domainObject()};
+        for (int i = 0; i < 199; ++i) {
+            DirectoryObject user = alice();
+            user.id = QStringLiteral("CN=user%1,CN=Users,").arg(i) + kBaseDn;
+            user.name = QStringLiteral("user%1").arg(i);
+            many.append(user);
+        }
+
+        DrsServer server;
+        server.setConfig(config());
+        server.setObjectProvider([many]() { return many; });
+
+        QByteArray handle;
+        quint32 werr = 1;
+        QVERIFY(DrsWire::parseDsBindReply(server.handleCall(0, DrsWire::dsBindRequest()),
+                                          &handle, &werr));
+        QList<DirectoryObject> objects;
+        quint64 usnHigh = 0;
+        bool moreData = true;
+        QVERIFY(DrsWire::parseGetNCChangesReply(
+            server.handleCall(3, DrsWire::getNCChangesRequest(handle, kBaseDn, 0, 1000)),
+            &objects, &usnHigh, &moreData, &werr));
+        QCOMPARE(objects.size(), 200);
+        // Bodies are deferred deepest-first, so the order of the decoded list
+        // is the walk's, not the batch's: membership is what this pins.
+        QSet<QString> ids;
+        for (const DirectoryObject &object : objects)
+            ids.insert(object.id);
+        QCOMPARE(ids.size(), 200);
+        QVERIFY(ids.contains(kBaseDn));
+        QVERIFY(ids.contains(QStringLiteral("CN=user198,CN=Users,") + kBaseDn));
+    }
+
+    // The attribute array in that reply: 25 triples, and two of them are a
+    // value-less (attrTyp, 0, null) — 0x00090037 and 0x00090040. Our reader
+    // required a referent for every triple and stopped at 8928. The array is
+    // deferred, so a zero count with a live referent would be a body that
+    // never comes.
+    void anAttributeWithNoValuesCarriesANullArrayReferent()
+    {
+        QByteArray stub;
+        appendU32(stub, 6); // pdwOutVersion
+        appendU32(stub, 6); // union tag: DRS_MSG_GETCHGREPLY_V6
+        stub.append(QByteArray(32, '\0')); // uuidDsaObjSrc, uuidInvocIdSrc
+        appendU32(stub, 0x00020000u);      // pNC: present
+        while (stub.size() % 8 != 0)
+            stub.append('\0');
+        auto appendU64 = [&stub](quint64 value) {
+            for (int i = 0; i < 8; ++i)
+                stub.append(char((value >> (8 * i)) & 0xff));
+        };
+        for (int i = 0; i < 6; ++i) // usnvecFrom, then usnTo
+            appendU64(0);
+        appendU32(stub, 0x00020004u); // pUpToDateVecSrc
+        appendU32(stub, 0);           // PrefixTableSrc.PrefixCount
+        appendU32(stub, 0);           // pPrefixEntry: none
+        appendU32(stub, 0);           // ulExtendedRet
+        appendU32(stub, 1);           // cNumObjects
+        appendU32(stub, 0);           // cNumBytes
+        appendU32(stub, 0x00020020u); // pObjects
+        appendU32(stub, 0);           // fMoreData
+        appendU32(stub, 1);           // nc_object_count
+        appendU32(stub, 0);           // nc_linked_attributes_count
+        appendU32(stub, 0);           // linked_attributes_count
+        appendU32(stub, 0);           // linked_attributes: none
+        appendU32(stub, 0);           // drs_error
+        appendDsName(stub, kBaseDn);
+
+        appendU32(stub, 1); // the vector's conformant count
+        while (stub.size() % 8 != 0)
+            stub.append('\0');
+        appendU32(stub, 2); // dwVersion
+        appendU32(stub, 0); // dwReserved1
+        appendU32(stub, 1); // cNumCursors
+        appendU32(stub, 0); // dwReserved2
+        stub.append(QByteArray(16, '\0')); // uuidSourceDsaInvocationID
+        appendU64(7); // usnHighPropUpdate
+        appendU64(0); // timeLastSyncSuccess
+        appendU32(stub, 0); // the prefix table's own count
+
+        appendU32(stub, 0);           // pNextEntInf: the last element
+        appendU32(stub, 0x00020040u); // pName
+        appendU32(stub, 1);           // ulFlags: ENTINF_FROM_MASTER
+        appendU32(stub, 2);           // AttrBlock.attrCount
+        appendU32(stub, 0x00020044u); // pAttr
+        appendU32(stub, 1);           // fIsNCPrefix
+        appendU32(stub, 0);           // pParentGuid: none
+        appendU32(stub, 0);           // pMetaDataExt: none
+        appendDsName(stub, kBaseDn);
+
+        appendU32(stub, 2); // the deferred array's max_count
+        appendU32(stub, 0x00090037u); // a value-less attribute
+        appendU32(stub, 0);           // valCount
+        const int nullReferent = stub.size();
+        appendU32(stub, 0);           // pAVal: null
+        appendU32(stub, 3);           // cn
+        appendU32(stub, 1);           // valCount
+        appendU32(stub, 0x00020048u); // pAVal
+        appendU32(stub, 1);           // ATTRVAL_ARRAY.max_count
+        const QByteArray cn = Ndr::utf16le(kBaseDn);
+        appendU32(stub, quint32(cn.size()));
+        appendU32(stub, 0x0002004cu); // pVal
+        appendU32(stub, quint32(cn.size())); // PBYTE_ARRAY.max_count
+        stub.append(cn);
+
+        QList<DirectoryObject> objects;
+        quint64 usnHigh = 0;
+        bool moreData = true;
+        quint32 werr = 1;
+        QVERIFY(DrsWire::parseGetNCChangesReply(stub, &objects, &usnHigh, &moreData, &werr));
+        QCOMPARE(objects.size(), 1);
+        QCOMPARE(objects.at(0).id, kBaseDn);
+        QCOMPARE(objects.at(0).attributes.value(QStringLiteral("cn")), kBaseDn);
+
+        // A non-null referent on a zero count would be a body the reader still
+        // has to find, so it is refused rather than left unread.
+        QByteArray liveReferent = stub;
+        liveReferent[nullReferent] = '\x48';
+        QVERIFY(!DrsWire::parseGetNCChangesReply(liveReferent, &objects, &usnHigh,
+                                                 &moreData, &werr));
+    }
+
     // A capped cycle reports fMoreData and the cursor it reached, and asking
     // again from that cursor delivers the rest. This is the loop a pull
     // replication runs.

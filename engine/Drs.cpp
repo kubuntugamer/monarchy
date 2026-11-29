@@ -371,9 +371,13 @@ Node attrBlockNode(const QList<AttrValue> &attrs, Referents &refs)
     for (const AttrValue &attr : attrs) {
         block.spine.append(u32Piece(attr.attid)); // ATTR.attrTyp
         block.spine.append(u32Piece(quint32(attr.values.count()))); // valCount
-        block.spine.append(u32Piece(refs.take())); // pAVal
+        // A stock DC leaves pAVal null when valCount is zero; a referent with
+        // no array behind it would be read as a deferral that never comes.
+        block.spine.append(u32Piece(attr.values.isEmpty() ? 0u : refs.take())); // pAVal
     }
     for (const AttrValue &attr : attrs) {
+        if (attr.values.isEmpty())
+            continue; // nothing was pointed at
         // ATTRVAL_ARRAY defer: max_count, then each (valLen, pVal) spine.
         Node values;
         values.spine.append(u32Piece(quint32(attr.values.count())));

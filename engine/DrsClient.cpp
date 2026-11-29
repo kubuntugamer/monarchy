@@ -247,11 +247,15 @@ bool walkAttrBlock(Ndr::Reader *reader, quint32 declaredCount, ChainEntry *entry
         quint32 arrayRef = 0;
         if (!reader->u32(&attid) || !reader->u32(&valCount) || !reader->u32(&arrayRef))
             return false;
-        if (arrayRef == 0 || valCount > 4096)
+        // An attribute with no values is still an ATTR: a stock DC writes
+        // (attrTyp, 0, null) for it, so only a zero count may carry no array.
+        if (valCount > 4096 || (valCount == 0 ? arrayRef != 0 : arrayRef == 0))
             return false;
         attrs.append(qMakePair(attid, valCount));
     }
     for (const auto &attr : attrs) {
+        if (attr.second == 0)
+            continue; // no ATTRVAL_ARRAY was pointed at
         quint32 count = 0;
         if (!reader->u32(&count) || count != attr.second)
             return false;
@@ -283,7 +287,10 @@ bool walkAttrBlock(Ndr::Reader *reader, quint32 declaredCount, ChainEntry *entry
 // element's own DSNAME and attribute block.
 bool walkChain(Ndr::Reader *reader, QList<ChainEntry> *entries, int depth = 0)
 {
-    if (depth > 64)
+    // A stock DC put 227 list elements in one reply, every header contiguous
+    // and every body behind them; the old cap of 64 refused that reply before
+    // it read a single body.
+    if (depth > 4096)
         return false;
     quint32 nextRef = 0;
     quint32 nameRef = 0;
