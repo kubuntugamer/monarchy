@@ -115,6 +115,42 @@ private slots:
                  derivedGuid);
     }
 
+    // A store promoted from a copy seeded its own objects, and the GUID it
+    // derives from each DN is not the source's GUID for the same object. Identity
+    // matching alone therefore appended a second object under one distinguished
+    // name, and both were served — two entries with two SIDs for one account.
+    // The DN is the fallback, and the object takes the source's GUID.
+    void foldsAPromotedCopyIntoTheSourceObjectAtTheSameDn()
+    {
+        const QString dn = QStringLiteral("CN=alice,CN=Users,DC=corp,DC=example,DC=com");
+        DirectoryObject local;
+        local.id = dn;
+        local.name = QStringLiteral("alice");
+        local.type = QStringLiteral("User");
+        local.attributes.insert(QStringLiteral("sAMAccountName"), QStringLiteral("alice"));
+
+        const QString sourceGuid = QStringLiteral("{77777777-7777-7777-7777-777777777777}");
+        LdapServer source;
+        source.addObject(domainObject());
+        source.addObject(account(QStringLiteral("alice"), sourceGuid));
+
+        LdapServer target;
+        target.addObject(domainObject());
+        target.addObject(local);
+
+        QVERIFY(target.applyReplication(cycleFrom(source)) >= 1);
+
+        int matches = 0;
+        for (const DirectoryObject &object : target.objects()) {
+            if (object.id.compare(dn, Qt::CaseInsensitive) == 0)
+                ++matches;
+        }
+        QCOMPARE(matches, 1);
+        QCOMPARE(liveObject(target, QStringLiteral("alice"))
+                     ->attributes.value(QStringLiteral("objectGUID")),
+                 sourceGuid);
+    }
+
     // What a cycle carries is the replicated attribute set, not the credentials:
     // each DC holds its own copy of the password hashes. Applying a cycle must
     // leave the hash this DC already had, or every account that replicated in

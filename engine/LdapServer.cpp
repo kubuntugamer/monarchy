@@ -1430,7 +1430,25 @@ void LdapServer::ensureRootDse() {
     root.type = QStringLiteral("Root DSE");
     root.kind = ObjectKind::Unknown;
     root.container = QString();
-    root.attributes.insert(QStringLiteral("namingContexts"), domainDn);
+    // Every partition this store actually answers under, not just the domain: a
+    // DC that bootstraps against this copy reads this list to learn what to
+    // replicate, and a list of one leaves it replicating one. The DNS
+    // application partitions are named only when objects have arrived under
+    // them, so the list never advertises an empty partition.
+    QStringList contexts{domainDn, configDn, schemaDn};
+    for (const QString &partition : {QStringLiteral("DomainDnsZones"),
+                                      QStringLiteral("ForestDnsZones")}) {
+        const QString root_ = QStringLiteral("DC=%1,%2").arg(partition, domainDn);
+        for (const DirectoryObject &object : m_objects) {
+            if (object.id.endsWith(QLatin1Char(',') + root_, Qt::CaseInsensitive)
+                || object.id.compare(root_, Qt::CaseInsensitive) == 0) {
+                contexts.append(root_);
+                break;
+            }
+        }
+    }
+    root.attributes.insert(QStringLiteral("namingContexts"),
+                           joinAttributeValues(contexts));
     root.attributes.insert(QStringLiteral("defaultNamingContext"), domainDn);
     root.attributes.insert(QStringLiteral("schemaNamingContext"), schemaDn);
     root.attributes.insert(QStringLiteral("configurationNamingContext"), configDn);
@@ -1607,6 +1625,19 @@ int LdapServer::applyReplication(const QList<DirectoryObject> &incoming)
             if (sameObject(m_objects[i])) {
                 liveIndex = i;
                 break;
+            }
+        }
+        // A store promoted from a copy derived objectGUIDs from DNs for the
+        // objects it seeded, and the source sends its own: matching by identity
+        // alone therefore left two objects under one DN, both served, each with
+        // a different SID. The DN is the fallback, and the object takes the
+        // source's GUID so the next cycle matches on identity.
+        if (liveIndex < 0) {
+            for (int i = 0; i < m_objects.size(); ++i) {
+                if (m_objects.at(i).id.compare(change.id, Qt::CaseInsensitive) == 0) {
+                    liveIndex = i;
+                    break;
+                }
             }
         }
 

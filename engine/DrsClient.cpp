@@ -207,6 +207,31 @@ QString drsTimeToIso(const QByteArray &bytes)
     return QDateTime::fromMSecsSinceEpoch(msecs, QTimeZone::UTC).toString(Qt::ISODate);
 }
 
+// A replicated attribute stamped as a time carries seconds since 1601 (measured
+// on whenCreated). A stamp in an element's metadata is a different unit: a
+// DSTIME, 100-ns intervals since 1601, which is what a FILETIME is. Reading
+// that one as seconds put it tens of thousands of years out, so drsTimeToIso
+// refused it and every pulled object kept the whenCreated it arrived with — and
+// never saw a later change move it.
+QString drsMetaTicksToIso(quint64 ticks)
+{
+    if (ticks == 0)
+        return QString();
+    // A partner that stamps in seconds is still read correctly: no seconds
+    // count reaches the tick epoch.
+    if (ticks < Q_INT64_C(116444736000000000))
+        ticks *= 10000000ull;
+    const qint64 seconds = qint64(ticks / 10000000ull) - Q_INT64_C(11644473600);
+    return QDateTime::fromSecsSinceEpoch(seconds, QTimeZone::UTC).toString(Qt::ISODate);
+}
+
+QString drsMetaTimeToIso(const QByteArray &bytes)
+{
+    if (bytes.size() != 8)
+        return QString();
+    return drsMetaTicksToIso(readLe64(bytes, 0));
+}
+
 QByteArray isoToDrsTime(const QDateTime &time)
 {
     QByteArray bytes;
@@ -394,6 +419,12 @@ bool walkChain(Ndr::Reader *reader, QList<ChainEntry> *entries, int depth = 0)
         // originating DSA and its USN. The stamp is the object's whenChanged,
         // which this client used to skip — so every pulled object served a
         // whenCreated and no whenChanged at all.
+        // One record per property, and each carries that property's own stamp.
+        // The object's whenChanged is the newest of them, not the first: the
+        // first record is usually objectClass, whose stamp is when the object
+        // was created, which is why a pulled object kept showing its creation
+        // time after every later change.
+        quint64 newest = 0;
         for (quint32 i = 0; i < propCount; ++i) {
             quint32 version = 0;
             if (!reader->u32(&version))
@@ -406,9 +437,10 @@ bool walkChain(Ndr::Reader *reader, QList<ChainEntry> *entries, int depth = 0)
             quint64 usn = 0;
             if (!reader->u64(&usn))
                 return false;
-            if (i == 0)
-                entry.whenChanged = drsTimeToIso(stamp);
+            if (stamp.size() == 8)
+                newest = qMax(newest, readLe64(stamp, 0));
         }
+        entry.whenChanged = drsMetaTicksToIso(newest);
     }
     entries->append(entry);
     return true;
