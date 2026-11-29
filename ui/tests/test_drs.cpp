@@ -258,6 +258,7 @@ struct ChainEntry {
     quint32 attrCount = 0;
     QByteArray attidsPacked;                    // le32 per ATTR, in wire order
     QHash<quint32, QByteArray> firstValue;      // attid -> first value bytes
+    QHash<quint32, QList<QByteArray>> values;   // attid -> every value, in order
 };
 
 bool walkDsName(Ndr::Reader *reader, QString *dn)
@@ -326,6 +327,7 @@ bool walkAttrBlock(Ndr::Reader *reader, quint32 declaredCount, ChainEntry *entry
             reader->align(4); // the next leaf opens on a boundary
             if (!entry->firstValue.contains(attr.first))
                 entry->firstValue.insert(attr.first, value);
+            entry->values[attr.first].append(value);
         }
     }
     return true;
@@ -1227,7 +1229,12 @@ private slots:
         QCOMPARE(user->firstValue.value(0x00090092u),
                  Ndr::sidFromString(QStringLiteral("S-1-5-21-1-2-3-500")));
         QCOMPARE(user->firstValue.value(0x00090008u), packed(512));
-        QCOMPARE(user->firstValue.value(0x00000000u),
+        // objectClass is the whole chain, most general first (MS-ADTS
+        // 3.1.1.3); a partner types the object by the most specific entry.
+        QCOMPARE(user->values.value(0x00000000u).size(), 4);
+        QCOMPARE(user->values.value(0x00000000u).value(0),
+                 Ndr::utf16le(QStringLiteral("top")));
+        QCOMPARE(user->values.value(0x00000000u).value(3),
                  Ndr::utf16le(QStringLiteral("user")));
         QCOMPARE(user->firstValue.value(0x00000031u),
                  Ndr::utf16le(user->dn));

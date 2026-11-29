@@ -288,6 +288,51 @@ QByteArray dsNameBytes(const QString &dn, const QUuid &guid, const QString &sidT
     return out;
 }
 
+// The class chain a partner reads objectClass as (MS-ADTS 3.1.1.3), most
+// general first. One word is not what a DC serves, and the class a partner
+// types the object by is the most specific entry: a computer that arrives as
+// only "user" is a user account to every client that pulls it.
+QStringList classChain(const DirectoryObject &object)
+{
+    const QString type = object.type.toLower();
+    const QStringList user{QStringLiteral("top"), QStringLiteral("person"),
+                           QStringLiteral("organizationalPerson"), QStringLiteral("user")};
+    switch (object.kind) {
+    case ObjectKind::User:
+        return user;
+    case ObjectKind::Computer:
+        return user + QStringList{QStringLiteral("computer")};
+    case ObjectKind::Group:
+        return {QStringLiteral("top"), QStringLiteral("group")};
+    case ObjectKind::Ou:
+        return {QStringLiteral("top"), QStringLiteral("organizationalUnit")};
+    case ObjectKind::Container:
+        return {QStringLiteral("top"), QStringLiteral("container")};
+    case ObjectKind::Domain:
+        return {QStringLiteral("top"), QStringLiteral("domain"), QStringLiteral("domainDNS")};
+    case ObjectKind::Unknown:
+        break;
+    }
+    // An object whose kind was never derived is named by its type word, which
+    // is how this side has always served it.
+    if (type == QLatin1String("user"))
+        return user;
+    if (type == QLatin1String("computer"))
+        return user + QStringList{QStringLiteral("computer")};
+    if (type == QLatin1String("security group") || type == QLatin1String("group")
+        || type == QLatin1String("distribution group"))
+        return {QStringLiteral("top"), QStringLiteral("group")};
+    if (type == QLatin1String("organizational unit") || type == QLatin1String("ou"))
+        return {QStringLiteral("top"), QStringLiteral("organizationalUnit")};
+    if (type == QLatin1String("container"))
+        return {QStringLiteral("top"), QStringLiteral("container")};
+    if (type == QLatin1String("domain"))
+        return {QStringLiteral("top"), QStringLiteral("domain"), QStringLiteral("domainDNS")};
+    if (type.isEmpty())
+        return QStringList();
+    return {type};
+}
+
 // Attribute values served for one object, aligned to the canonical attids.
 // Password material (unicodePwd, supplementalCredentials) is deliberately not
 // served: this DC offers replication-level conformance, not secret export.
@@ -346,11 +391,10 @@ QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
                 quint64((changed.toSecsSinceEpoch() + 11644473600LL) * 10000000LL));
         add(kAttidWhenChanged, {fileTime});
     }
-    const QString objectClass = object.type == QStringLiteral("User")
-        ? QStringLiteral("user")
-        : object.type == QStringLiteral("Security Group") ? QStringLiteral("group")
-                                                          : object.type.toLower();
-    add(kAttidObjectClass, {Ndr::utf16le(objectClass)});
+    QList<QByteArray> objectClasses;
+    for (const QString &className : classChain(object))
+        objectClasses.append(Ndr::utf16le(className));
+    add(kAttidObjectClass, objectClasses);
     add(kAttidCn, {Ndr::utf16le(object.name)});
     const QUuid storedGuid =
         QUuid(object.attributes.value(QStringLiteral("objectGUID")));

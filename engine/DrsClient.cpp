@@ -385,6 +385,28 @@ QString valueText(quint32 attid, const QByteArray &bytes)
     }
 }
 
+// objectClass is a chain, most general first (MS-ADTS 3.1.1.3): a user is
+// top, person, organizationalPerson, user; a computer adds computer, which is
+// both a user and a computer. Taking the first value names every pulled object
+// "top", so the class the store keeps is the most specific one the chain
+// carries, and the chain's order does not decide it.
+int classSpecificity(const QString &lowered)
+{
+    if (lowered == QLatin1String("top"))
+        return 0;
+    if (lowered == QLatin1String("person"))
+        return 1;
+    if (lowered == QLatin1String("organizationalperson"))
+        return 2;
+    if (lowered == QLatin1String("user") || lowered == QLatin1String("group")
+        || lowered == QLatin1String("organizationalunit")
+        || lowered == QLatin1String("container") || lowered == QLatin1String("domain"))
+        return 3;
+    if (lowered == QLatin1String("computer") || lowered == QLatin1String("domaindns"))
+        return 4;
+    return -1; // a class this store does not name
+}
+
 // objectClass travels lowercase (AD serves "user" and "group"); the console
 // and the rest of the store name the types "User" and "Security Group".
 QString displayTypeFromClass(const QString &objectClass)
@@ -417,9 +439,36 @@ DirectoryObject toDirectoryObject(const ChainEntry &entry)
     QString cn;
     QString name;
     QString objectClass;
+    int classRank = -1;
     for (auto it = entry.values.constBegin(); it != entry.values.constEnd(); ++it) {
         const quint32 attid = it.key();
         const QString text = it.value().isEmpty() ? QString() : valueText(attid, it.value().first());
+        if (attid == kAttidObjectClass) {
+            // The whole chain is what says which class the object is; a chain
+            // with no class this store names leaves the first value standing,
+            // which is what a sender that serves one value means by it. The
+            // chain is kept the way an LDAP write keeps it (joined by ';'), so
+            // the matcher and the entry builder read a pulled object and a
+            // written one alike.
+            QStringList chain;
+            for (const QByteArray &value : it.value()) {
+                const QString candidate = valueText(attid, value);
+                if (candidate.isEmpty())
+                    continue;
+                chain.append(candidate);
+                const int rank = classSpecificity(candidate.toLower());
+                if (rank > classRank) {
+                    classRank = rank;
+                    objectClass = candidate.toLower();
+                }
+            }
+            if (!chain.isEmpty())
+                object.attributes.insert(QStringLiteral("objectClass"),
+                                         chain.join(QLatin1Char(';')));
+            if (objectClass.isEmpty() && !chain.isEmpty())
+                objectClass = chain.first();
+            continue;
+        }
         if (attid == kAttidMember) {
             for (const QByteArray &value : it.value()) {
                 const QString member = dsNameValueToDn(value);
@@ -436,8 +485,6 @@ DirectoryObject toDirectoryObject(const ChainEntry &entry)
             cn = text;
         else if (attid == kAttidName)
             name = text;
-        else if (attid == kAttidObjectClass)
-            objectClass = text;
         else if (attid == kAttidDescription)
             object.description = text;
     }

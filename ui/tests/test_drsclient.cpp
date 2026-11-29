@@ -1100,6 +1100,55 @@ private slots:
 
     // The agent is the DRA half: a partner named once, pulled when asked,
     // applying into a real store with a cursor that survives between pulls.
+    // objectClass is a chain, most general first (MS-ADTS 3.1.1.3), and that is
+    // what a stock DC serves: the 4.24.7 reply carried four values for a user.
+    // Our reader took the first of them, so every pulled account was named
+    // "top" and lost its kind; the class kept has to be the most specific one
+    // the chain carries, whatever order the sender put them in.
+    void aPulledObjectIsTypedByTheMostSpecificClassInItsChain()
+    {
+        DirectoryObject computer = alice();
+        computer.id = QStringLiteral("CN=wks01,CN=Computers,") + kBaseDn;
+        computer.name = QStringLiteral("wks01");
+        computer.type = QStringLiteral("Computer");
+        computer.attributes.insert(QStringLiteral("sAMAccountName"),
+                                   QStringLiteral("wks01$"));
+        computer.attributes.insert(QStringLiteral("uSNChanged"), QStringLiteral("3"));
+        const QList<DirectoryObject> batch{domainObject(), alice(), computer};
+
+        DrsServer server;
+        server.setConfig(config());
+        server.setObjectProvider([batch]() { return batch; });
+
+        QByteArray handle;
+        quint32 werr = 1;
+        QVERIFY(DrsWire::parseDsBindReply(server.handleCall(0, DrsWire::dsBindRequest()),
+                                          &handle, &werr));
+        QList<DirectoryObject> objects;
+        quint64 usnHigh = 0;
+        bool moreData = true;
+        QVERIFY(DrsWire::parseGetNCChangesReply(
+            server.handleCall(3, DrsWire::getNCChangesRequest(handle, kBaseDn, 0, 1000)),
+            &objects, &usnHigh, &moreData, &werr));
+
+        QString userType;
+        QString computerType;
+        QString chain;
+        for (const DirectoryObject &object : objects) {
+            if (object.id == alice().id) {
+                userType = object.type;
+                chain = object.attributes.value(QStringLiteral("objectClass"));
+            }
+            if (object.id == computer.id)
+                computerType = object.type;
+        }
+        // A computer is a user and a computer; the computer in the chain wins.
+        QCOMPARE(userType, QStringLiteral("User"));
+        QCOMPARE(computerType, QStringLiteral("Computer"));
+        // The whole chain is kept the way an LDAP write keeps it.
+        QCOMPARE(chain, QStringLiteral("top;person;organizationalPerson;user"));
+    }
+
     void aPullAgentConvergesTwoStores()
     {
         SharedObjects shared;
