@@ -195,7 +195,7 @@ int ReplicationAgent::pullOnce(QString *error)
         QStringList published = m_ncs;
         const QString suffix = m_ncs.value(0);
         if (!suffix.isEmpty()
-            && DrsWire::fetchRootDseNamingContexts(host, 389, suffix, &published)) {
+            && DrsWire::fetchRootDseNamingContexts(host, m_ldapPort, suffix, &published)) {
             for (const QString &dn : published) {
                 if (!m_ncs.contains(dn, Qt::CaseInsensitive))
                     m_ncs.append(dn);

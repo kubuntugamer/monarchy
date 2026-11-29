@@ -56,6 +56,8 @@ public:
     // space, so each keeps its own cursor. Pulling one of them and calling that
     // replication is what leaves a partner without the topology that names it.
     void setNamingContexts(const QStringList &dns);
+    // The port the source answers LDAP on, used only to read its root DSE.
+    void setLdapPort(quint16 port) { m_ldapPort = port == 0 ? 389 : port; }
     void setSink(Sink sink) { m_sink = std::move(sink); }
 
     // How this DSA names itself to the source once a pull has succeeded: its
@@ -133,6 +135,9 @@ private:
     // The source's root DSE is asked for its naming contexts once per agent:
     // the partitions a DC holds do not change between cycles.
     bool m_askedNamingContexts = false;
+    // LDAP on the source, which is where the root DSE is read. 389 unless the
+    // partner publishes something else, as a dev set on one host does.
+    quint16 m_ldapPort = 389;
 };
 
 #endif // REPLICATIONAGENT_H

@@ -1310,6 +1310,8 @@ bool DcService::start(const QString &dcDir)
         }
         m_replicationAgent->setNamingContexts(namingContexts);
     }
+    m_replicationAgent->setLdapPort(
+        quint16(dcConfig.value(QStringLiteral("replicaLdapPort"), 389).toUInt()));
     m_replicationAgent->setSink([this](const QList<DirectoryObject> &objects,
                                        const QList<DrsWire::LinkValue> &links) {
         return m_ldapServer->applyReplication(objects)

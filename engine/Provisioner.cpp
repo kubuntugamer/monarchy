@@ -1130,6 +1130,7 @@ ProvisionResult provisionDomain(const ProvisionConfig &config)
     conf.setValue(QStringLiteral("replicaUser"), QStringLiteral("Administrator"));
     conf.setValue(QStringLiteral("replicaHost"), QString());
     conf.setValue(QStringLiteral("replicaPort"), 0);
+    conf.setValue(QStringLiteral("replicaLdapPort"), 389);
     conf.setValue(QStringLiteral("replicaIntervalSeconds"), 300);
     conf.sync();
 
@@ -1584,6 +1585,12 @@ ProvisionResult promoteDomain(const ProvisionConfig &config)
                       : config.replicaUser.trimmed());
     conf.setValue(QStringLiteral("replicaHost"), replicaHost);
     conf.setValue(QStringLiteral("replicaPort"), replicaPort);
+    // Where the source answers LDAP, so its root DSE can be asked which
+    // partitions it holds. A copy that names its own ports (a dev set on one
+    // host) does not listen on 389, and asking the wrong port would leave the
+    // pull reading three partitions out of five.
+    conf.setValue(QStringLiteral("replicaLdapPort"),
+                  sourceConf.value(QStringLiteral("ldapPort"), 389).toUInt());
     conf.setValue(QStringLiteral("replicaIntervalSeconds"), 300);
     conf.sync();
     if (conf.status() != QSettings::NoError) {

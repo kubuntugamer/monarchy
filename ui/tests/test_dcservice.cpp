@@ -38,6 +38,10 @@ QMap<QString, quint16> declaredPorts(const QString &dcDir)
     for (const QString &key : conf.allKeys()) {
         if (!key.endsWith(QStringLiteral("Port")))
             continue;
+        // The replica keys name the *partner's* ports, not ours: nothing on this
+        // host is supposed to accept on them.
+        if (key.startsWith(QStringLiteral("replica")))
+            continue;
         bool ok = false;
         const uint value = conf.value(key).toUInt(&ok);
         if (ok && value != 0)
