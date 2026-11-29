@@ -764,8 +764,9 @@ private slots:
         appendU32(stub, 1);           // valCount
         appendU32(stub, 0x00020048u); // pAVal
         // An ATTID this client has no name for, carrying a value: the value is
-        // dropped, and that is what the pull has to be able to report.
-        appendU32(stub, 0x00090042u);
+        // dropped, and that is what the pull has to be able to report. Prefix
+        // 0x29 is outside the measured map, so no schema row can carry it.
+        appendU32(stub, 0x00290001u);
         appendU32(stub, 1);           // valCount
         appendU32(stub, 0x00020050u); // pAVal
         appendU32(stub, 1);           // ATTRVAL_ARRAY.max_count
@@ -798,7 +799,7 @@ private slots:
         // Only an ATTID that carried a value loses something; the value-less
         // 0x00090037 drops nothing and is not reported.
         QCOMPARE(unnamed.size(), 1);
-        QVERIFY(unnamed.contains(0x00090042u));
+        QVERIFY(unnamed.contains(0x00290001u));
         QVERIFY(!unnamed.contains(0x00000003u)); // cn is named, not dropped
 
         // A non-null referent on a zero count would be a body the reader still
@@ -910,9 +911,9 @@ private slots:
                  QStringLiteral("TRUE"));
         QCOMPARE(objects.at(0).attributes.value(QStringLiteral("cn")), kBaseDn);
         // Nothing is filed under isDeleted twice, and the id that means
-        // replPropertyMetaData is one this client cannot name rather than one
-        // it misnames.
-        QVERIFY(unnamed.contains(0x00090003u));
+        // replPropertyMetaData is named as that and not as the tombstone flag.
+        QCOMPARE(Drs::attributeNameForId(0x00090003u),
+                 QStringLiteral("replPropertyMetaData"));
         QVERIFY(!unnamed.contains(0x00020030u));
     }
 

@@ -873,11 +873,38 @@ const ClassIdEntry kClassIds[] = {
         {0x00010008u, "organizationalRole"}, // 2.5.6.8
         {0x00010009u, "groupOfNames"}, // 2.5.6.9
 };
+
+#include "DrsAttributes.inc"
+
+// The attribute table, indexed both ways once. Keyed by ATTID for the wire and
+// by the lowered display name for anything that names an attribute.
+const QHash<quint32, const AttributeIdEntry *> &attributesById()
+{
+    static const QHash<quint32, const AttributeIdEntry *> map = [] {
+        QHash<quint32, const AttributeIdEntry *> built;
+        for (const AttributeIdEntry &entry : kAttributeIds)
+            built.insert(entry.id, &entry);
+        return built;
+    }();
+    return map;
+}
+
+const QHash<QString, const AttributeIdEntry *> &attributesByName()
+{
+    static const QHash<QString, const AttributeIdEntry *> map = [] {
+        QHash<QString, const AttributeIdEntry *> built;
+        for (const AttributeIdEntry &entry : kAttributeIds)
+            built.insert(QString::fromLatin1(entry.name).toLower(), &entry);
+        return built;
+    }();
+    return map;
+}
 } // namespace
 
-// PrefixTableSrc defer, over the canonical 19-entry MS-DRSR 5.12.2 prefix
-// map built above. Entry id is the ATTID high word; the bytes are the partial
-// binary OID (final sub-identifier stripped).
+// PrefixTableSrc defer, over the 41-entry prefix map built above (the map a
+// stock DC publishes, not the 19 MS-DRSR 5.12.2 makes mandatory). Entry id is
+// the ATTID high word; the bytes are the partial binary OID (final
+// sub-identifier stripped).
 Node prefixTableNode(Referents &refs)
 {
     const QList<QPair<quint32, QByteArray>> entries = prefixEntries();
@@ -2494,6 +2521,27 @@ QString classNameForClassId(quint32 classId)
             return QString::fromLatin1(entry.name);
     }
     return QString();
+}
+
+// The attribute half of the same reduction. A stock DC's schema partition is
+// where the names and oMSyntax values come from; an id outside the table or a
+// name the schema does not carry is unnamed, and says so rather than guessing.
+QString attributeNameForId(quint32 attid)
+{
+    const auto it = attributesById().constFind(attid);
+    return it == attributesById().constEnd() ? QString() : QString::fromLatin1(it.value()->name);
+}
+
+quint32 attributeIdForName(const QString &name)
+{
+    const auto it = attributesByName().constFind(name.toLower());
+    return it == attributesByName().constEnd() ? 0u : it.value()->id;
+}
+
+quint8 attributeSyntaxForId(quint32 attid)
+{
+    const auto it = attributesById().constFind(attid);
+    return it == attributesById().constEnd() ? quint8(0) : it.value()->syntax;
 }
 
 quint32 classIdForClass(const QString &className)

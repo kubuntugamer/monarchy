@@ -543,6 +543,25 @@ private:
     }
 
 private slots:
+    // The attribute table both DCs measure against: an ATTID names the schema
+    // row it reduces from, the way back is case-insensitive, and the oMSyntax
+    // is what decides how its bytes decode. Ids outside the table stay unnamed
+    // rather than being guessed at.
+    void attributeTableNamesTheSchemaRowBehindAnId()
+    {
+        QCOMPARE(Drs::attributeNameForId(0x00150003u), QStringLiteral("mail"));
+        QCOMPARE(Drs::attributeNameForId(0x0000002Au), QStringLiteral("givenName"));
+        QCOMPARE(Drs::attributeNameForId(0x00230010u), QStringLiteral("msDFSR-Flags"));
+        QCOMPARE(Drs::attributeIdForName(QStringLiteral("givenName")), 0x0000002Au);
+        QCOMPARE(Drs::attributeIdForName(QStringLiteral("GIVENNAME")), 0x0000002Au);
+        QCOMPARE(Drs::attributeIdForName(QStringLiteral("mail")), 0x00150003u);
+        QCOMPARE(int(Drs::attributeSyntaxForId(0x00000004u)), 64); // sn: Unicode
+        QCOMPARE(int(Drs::attributeSyntaxForId(0x00020001u)), 2);  // instanceType
+        QCOMPARE(int(Drs::attributeSyntaxForId(0x00230010u)), 2);  // msDFSR-Flags
+        QVERIFY(Drs::attributeNameForId(0x00290001u).isEmpty());
+        QVERIFY(Drs::attributeNameForId(0x00090003u) == QStringLiteral("replPropertyMetaData"));
+    }
+
     // MS-DRSR assigns the replication lifecycle calls opnums 2 and 4; 21 and 22
     // are DsGetMemberships2 and DsReplicaVerifyObjects. Answering the wrong
     // numbers means a real client triggering replication is told the call is

@@ -345,28 +345,18 @@ bool walkChain(Ndr::Reader *reader, QList<ChainEntry> *entries, int depth = 0)
     return true;
 }
 
+// The name an ATTID carries, from the schema table both DCs measure against.
+// An id outside it is unnamed, and the caller counts it rather than inventing
+// a name: fifteen hardcoded ids used to leave a pulled account with no mail,
+// no sn and no pwdLastSet, and one of them named the wrong attribute.
 QString attributeName(quint32 attid)
 {
-    switch (attid) {
-    case kAttidObjectClass: return QStringLiteral("objectClass");
-    case kAttidCn: return QStringLiteral("cn");
-    case kAttidDescription: return QStringLiteral("description");
-    case kAttidMember: return QStringLiteral("member");
-    case kAttidDistinguishedName: return QStringLiteral("distinguishedName");
-    case kAttidInstanceType: return QStringLiteral("instanceType");
-    case kAttidWhenCreated: return QStringLiteral("whenCreated");
-    case kAttidName: return QStringLiteral("name");
-    case kAttidObjectGuid: return QStringLiteral("objectGUID");
-    case kAttidIsDeleted: return QStringLiteral("isDeleted");
-    case kAttidUserAccountControl: return QStringLiteral("userAccountControl");
-    case kAttidObjectSid: return QStringLiteral("objectSid");
-    case kAttidSamAccountName: return QStringLiteral("sAMAccountName");
-    case kAttidUserPrincipalName: return QStringLiteral("userPrincipalName");
-    case kAttidWhenChanged: return QStringLiteral("whenChanged");
-    default: return QString();
-    }
+    return Drs::attributeNameForId(attid);
 }
 
+// How the schema says an attribute's bytes decode. Two attributes share the
+// octet-string syntax and are still not hex — a GUID and a SID have their own
+// wire forms — so they are named ids, not syntax cases.
 QString valueText(quint32 attid, const QByteArray &bytes)
 {
     switch (attid) {
@@ -376,15 +366,23 @@ QString valueText(quint32 attid, const QByteArray &bytes)
     }
     case kAttidObjectSid:
         return Ndr::sidToString(bytes);
-    case kAttidInstanceType:
-    case kAttidUserAccountControl:
-        return bytes.size() == 4 ? QString::number(readLe32(bytes, 0)) : QString();
-    case kAttidIsDeleted:
+    default:
+        break;
+    }
+
+    switch (Drs::attributeSyntaxForId(attid)) {
+    case 1: // BOOLEAN: one byte
         return (!bytes.isEmpty() && bytes.at(0) != '\0') ? QStringLiteral("TRUE")
                                                          : QStringLiteral("FALSE");
-    case kAttidWhenCreated:
-    case kAttidWhenChanged:
+    case 2:  // INTEGER: four bytes
+    case 10: // ENUMERATED
+        return bytes.size() == 4 ? QString::number(readLe32(bytes, 0)) : QString();
+    case 65: // LARGE_INTEGER: eight bytes (pwdLastSet, lastLogonTimestamp)
+        return bytes.size() == 8 ? QString::number(readLe64(bytes, 0)) : QString();
+    case 24: // UTC time, carried as a FILETIME
         return fileTimeToIso(bytes);
+    case 4:  // octet string with no better form: hex, not a misread string
+        return QString::fromLatin1(bytes.toHex());
     default:
         return fromUtf16(bytes);
     }
@@ -491,7 +489,18 @@ DirectoryObject toDirectoryObject(const ChainEntry &entry, QSet<quint32> *unname
             continue;
         }
         const QString attribute = attributeName(attid);
-        if (attribute.isEmpty() || text.isEmpty()) {
+        // A replicated attribute can carry several values (proxyAddresses,
+        // otherTelephone, ...). The store keeps multi-valued attributes as
+        // ';'-joined lists, the same way objectClass is kept, so a pulled
+        // account does not lose every value but the first.
+        QStringList texts;
+        for (const QByteArray &value : it.value()) {
+            const QString one = valueText(attid, value);
+            if (!one.isEmpty())
+                texts.append(one);
+        }
+        const QString joined = texts.join(QLatin1Char(';'));
+        if (attribute.isEmpty() || joined.isEmpty()) {
             // An ATTID without a name is not turned into one, and the value is
             // dropped: enough of those and a pulled account has no mail, no sn
             // and no pwdLastSet, with nothing said about it. The caller can ask
@@ -500,13 +509,13 @@ DirectoryObject toDirectoryObject(const ChainEntry &entry, QSet<quint32> *unname
                 unnamed->insert(attid);
             continue;
         }
-        object.attributes.insert(attribute, text);
+        object.attributes.insert(attribute, joined);
         if (attid == kAttidCn)
-            cn = text;
+            cn = joined;
         else if (attid == kAttidName)
-            name = text;
+            name = joined;
         else if (attid == kAttidDescription)
-            object.description = text;
+            object.description = joined;
     }
 
     object.type = displayTypeFromClass(objectClass);

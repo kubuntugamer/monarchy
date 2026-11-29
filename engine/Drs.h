@@ -81,6 +81,17 @@ QByteArray partialBinaryOid(const char *oidText);
 QString classNameForClassId(quint32 classId);
 quint32 classIdForClass(const QString &className);
 
+// The attribute half of the same map: an ATTID is an attribute's attributeID
+// reduced the same way (u32 prefix entry << 16 | final arc), and the schema
+// partition names what it carries. The table is the 1499 attributeSchema rows
+// of a stock Samba 4.24.7 (DrsAttributes.inc), each with its oMSyntax — the
+// value that decides how an attribute's bytes decode, and the only thing that
+// tells a 4-byte integer from a Unicode string. An id the table does not carry
+// stays unnamed; syntax 0 means the same thing.
+QString attributeNameForId(quint32 attid);
+quint32 attributeIdForName(const QString &name); // case-insensitive
+quint8 attributeSyntaxForId(quint32 attid);
+
 // Stable per-DC identity, derived from the domain SID and DC name so cursors
 // and GUID checks survive a restart without a store write.
 QUuid invocationId(const QString &domainSid, const QString &dcName);
