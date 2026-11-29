@@ -31,6 +31,7 @@
 
 #include "Drs.h"
 #include "DrsClient.h"
+#include "Epm.h"
 #include "Ndr.h"
 #include "LdapServer.h"
 #include "Ntlm.h"
@@ -314,32 +315,41 @@ private:
 
     QByteArray lookupReply(quint32 callId) const
     {
-        // Floors name their protocol in the left-hand side; the transport floor
-        // carries the port in network order.
-        QByteArray tower;
-        appendLe16(tower, 2); // two floors
-        appendLe16(tower, 16);
-        tower.append(Rpc::kNdrSyntaxUuid); // the interface's own floor
-        appendLe16(tower, 4);
-        appendLe16(tower, 3);
-        appendLe16(tower, 0);
-        appendLe16(tower, 16);
-        tower.append(QByteArray::fromHex("8a885d041ceb11c99fe808002b104860")); // TCP
-        appendLe16(tower, 4);
-        tower.append(char((m_dynamicPort >> 8) & 0xff));
-        tower.append(char(m_dynamicPort & 0xff));
-        appendLe16(tower, 0);
-        appendLe16(tower, 0); // a tower closes with the first floor's length
+        // The reply a stock 4.24.7 epmapper sends for one match, read off the
+        // wire: the handle in place, num_ents as a plain word, the conformant
+        // array as max/offset/actual, then one entry — object GUID, a referent
+        // to the tower, the annotation as offset/length/bytes — and the tower
+        // itself deferred behind the array, opened by its length and the
+        // subcontext length. The floors come from the server's own builder, so
+        // a change to the tower shape cannot pass here and fail against a DC.
+        Epm::Entry entry;
+        entry.uuid = Drs::interface().uuid;
+        entry.major = Drs::interface().major;
+        entry.minor = Drs::interface().minor;
+        entry.port = m_dynamicPort;
+        entry.annotation = QStringLiteral("drsuapi");
+        const QByteArray tower = Epm::tower(entry, QHostAddress::LocalHost, QString());
+        const QByteArray annotation = QByteArrayLiteral("drsuapi\0");
 
         QByteArray stub;
         stub.append(QByteArray(20, '\0')); // ept_lookup_handle
-        appendLe32(stub, 1);               // one entry
-        appendLe32(stub, 0);               // entry status
-        appendLe32(stub, quint32(tower.size()));
-        appendLe32(stub, 0); // octet-string offset
+        appendLe32(stub, 1);               // num_ents
+        appendLe32(stub, 1);               // maximum count
+        appendLe32(stub, 0);               // offset
+        appendLe32(stub, 1);               // actual count
+        stub.append(QByteArray(16, '\0')); // object: no GUID on these
+        appendLe32(stub, 2);               // tower referent
+        appendLe32(stub, 0);               // annotation offset
+        appendLe32(stub, quint32(annotation.size()));
+        stub.append(annotation);
+        while (stub.size() % 4 != 0)
+            stub.append('\0');
+        appendLe32(stub, quint32(tower.size())); // tower_length
+        appendLe32(stub, quint32(tower.size())); // subcontext length
         stub.append(tower);
         while (stub.size() % 4 != 0)
             stub.append('\0');
+        appendLe32(stub, 0); // status
         return responsePdu(2, callId, stub);
     }
 
@@ -1299,9 +1309,10 @@ private slots:
 
         // The query that found it, in the shape a stock epmapper reads: the
         // inquiry, a null object referent, the interface's referent and then
-        // the id it points at, which is 60 bytes in all. Writing the id where
-        // the referent belongs put every later field four bytes early and a
-        // Samba mapper answered with `Pull bytes 4` and a reset.
+        // the id it points at, which is 60 bytes in all. Moving that id behind
+        // the argument list — where a deferred pointer would normally put it —
+        // is answered by a 4.24.7 mapper with an NDR fault, so the in-place
+        // form is the measured one.
         const QByteArray lookup = peer.epmLookupStub();
         QCOMPARE(lookup.size(), 60);
         // MATCH_BY_IF: a stock epmapper only consults the interface id at 1.
@@ -1312,7 +1323,9 @@ private slots:
         QCOMPARE(readU32(lookup.mid(28, 4)), 4u); // major 4, minor 0
         QCOMPARE(readU32(lookup.mid(32, 4)), 1u); // vers_option
         QCOMPARE(lookup.mid(36, 20), QByteArray(20, '\0')); // entry handle
-        QCOMPARE(readU32(lookup.mid(56, 4)), 4u);            // max_ents
+        // A page wide enough that a mapper which ignores the interface filter
+        // still reaches DRSUAPI: 4.24.7 answers 3 pipe and socket entries first.
+        QCOMPARE(readU32(lookup.mid(56, 4)), 32u); // max_ents
 
         QVERIFY2(client.bindInterface(&error), qPrintable(error));
         QVERIFY2(client.dsBind(&error), qPrintable(error));

@@ -3,6 +3,8 @@
 
 #include "DrsClient.h"
 
+#include <algorithm>
+
 #include <QDateTime>
 #include <QSet>
 #include <QTimeZone>
@@ -923,6 +925,21 @@ bool bindAccepted(const QByteArray &pdu)
     return false;
 }
 
+// Whether a tower's first floor names this interface: the floor's left-hand
+// side opens with the one-byte UUID protocol id and then the interface UUID in
+// the same byte order a bind carries.
+bool towerNamesInterface(const QByteArray &tower, const QByteArray &uuid)
+{
+    if (tower.size() < 22)
+        return false;
+    const quint16 lhsLength = readLe16(tower, 2);
+    if (lhsLength < 17 || tower.size() < 4 + lhsLength)
+        return false;
+    if (quint8(tower.at(4)) != 0x0d)
+        return false;
+    return tower.mid(5, 16) == uuid;
+}
+
 // A tower is a list of floors; a transport floor names its protocol in the
 // left-hand side and carries the address in the right. The TCP address opens
 // with the port in network order (MS-RPCE §6.2.1.2).
@@ -942,7 +959,14 @@ bool parseTowerPort(const QByteArray &tower, quint16 *port)
         pos += 2;
         if (pos + int(rhsLength) > tower.size())
             return false;
-        if (lhsLength == 16 && guidFromBytes(lhs) == kTcpProtocol && rhsLength >= 2) {
+        // The transport floor a stock epmapper writes is the one-byte protocol
+        // 0x07 (ncacn_ip_tcp) with the port as its two-byte right-hand side; a
+        // tower written with the transport's own UUID instead carries the port
+        // the same way, so both forms are read here. Looking only for the UUID
+        // form is why a stock tower never yielded a port.
+        const bool tcpFloor = (lhsLength == 1 && quint8(lhs.at(0)) == 0x07)
+                              || (lhsLength == 16 && guidFromBytes(lhs) == kTcpProtocol);
+        if (tcpFloor && rhsLength >= 2) {
             const quint16 found = quint16((quint8(tower.at(pos)) << 8)
                                           | quint8(tower.at(pos + 1)));
             if (found != 0) {
@@ -989,17 +1013,20 @@ bool lookupEndpoint(const QString &host, quint16 epmPort, const QByteArray &ifac
     // pipes and never with DRSUAPI.
     putLe32(stub, 1); // inquiry_type
     putLe32(stub, 0); // object: null referent
-    // The interface is a `[in,ptr]` argument, so its referent sits in the
-    // fixed part and the id follows it. This word was missing, which put every
-    // field after it four bytes early and made a stock epmapper read the id's
-    // first word as the referent and then run off the end of the stub.
+    // The interface is a `[in,ptr]` argument, so its referent sits in the fixed
+    // part and the id follows it; a stock epmapper (pidl) reads the referent's
+    // data in place, and moving that data behind the argument list — the way a
+    // deferred pointer is normally written — is answered with an NDR fault.
     putLe32(stub, 0x00020000u);
     stub.append(ifaceUuid);
     putLe16(stub, major);
     putLe16(stub, minor);
     putLe32(stub, 1);                   // vers_option: major version only
     stub.append(QByteArray(20, '\0')); // ept_lookup_handle
-    putLe32(stub, 4);                   // max_ents
+    // A stock mapper ignores the interface filter and pages its whole table, so
+    // the page has to be wide enough to reach the entry actually wanted: four
+    // entries ended before DRSUAPI on a Samba DC, which publishes 32.
+    putLe32(stub, 32);                  // max_ents
     if (!sendPdu(&socket, DrsWire::requestPdu(2, 2, stub))) {
         if (error)
             *error = QStringLiteral("could not send the endpoint query");
@@ -1011,27 +1038,61 @@ bool lookupEndpoint(const QString &host, quint16 epmPort, const QByteArray &ifac
         return false;
     }
 
+    // The reply is ept_lookup's: the entry handle in place, num_ents as a plain
+    // word (`[out] uint32 *` carries no referent on the wire, which a stock
+    // epmapper confirms), then the array as max_count/offset/actual_count and
+    // one entry per match: object GUID, a referent to the tower, and the
+    // annotation as offset/length/bytes. The towers themselves are deferred
+    // behind the whole array, one referent each, in the order the entries name
+    // them. Reading this as status/tower-length/offset — which is what this did
+    // — walked the array off its own alignment after the first entry.
     const QByteArray replyStub = pdu.mid(kResponseHeader);
     Ndr::Reader reader(replyStub);
     quint32 numEnts = 0;
-    if (!reader.skip(20) || !reader.u32(&numEnts)) {
+    quint32 maxCount = 0;
+    quint32 arrayOffset = 0;
+    quint32 actualCount = 0;
+    if (!reader.skip(20) || !reader.u32(&numEnts) || !reader.u32(&maxCount)
+        || !reader.u32(&arrayOffset) || !reader.u32(&actualCount)) {
         if (error)
             *error = QStringLiteral("the endpoint reply could not be parsed");
         return false;
     }
+    struct TowerRef {
+        quint32 referent = 0;
+    };
+    QList<TowerRef> refs;
     for (quint32 i = 0; i < numEnts && i < 32; ++i) {
-        quint32 status = 0;
-        quint32 towerLength = 0;
-        quint32 towerOffset = 0;
-        if (!reader.u32(&status) || !reader.u32(&towerLength) || !reader.u32(&towerOffset))
+        quint32 referent = 0;
+        quint32 annotationOffset = 0;
+        quint32 annotationLength = 0;
+        if (!reader.skip(16) || !reader.u32(&referent) || !reader.u32(&annotationOffset)
+            || !reader.u32(&annotationLength))
             break;
-        QByteArray tower;
-        if (!reader.bytes(int(towerLength), &tower))
+        if (!reader.skip(int(annotationLength)))
             break;
         reader.align(4);
-        if (status != 0)
-            continue;
-        if (parseTowerPort(tower, port))
+        if (referent != 0)
+            refs.append(TowerRef{referent});
+    }
+    // The deferred referents travel in referent-id order; a mapper that named
+    // them out of order still gets paired up by the id the entry carried.
+    std::sort(refs.begin(), refs.end(), [](const TowerRef &a, const TowerRef &b) {
+        return a.referent < b.referent;
+    });
+    for (const TowerRef &ref : refs) {
+        quint32 towerLength = 0;
+        quint32 towerSubLength = 0;
+        QByteArray tower;
+        if (!reader.u32(&towerLength) || !reader.u32(&towerSubLength)
+            || !reader.bytes(int(towerLength), &tower))
+            break;
+        reader.align(4);
+        // The mapper is not trusted to have honoured the interface filter: a
+        // stock Samba mapper answers with the first entries of its table
+        // whatever was asked for, so the answer is matched on the interface a
+        // tower names in its own first floor rather than on the request.
+        if (towerNamesInterface(tower, ifaceUuid) && parseTowerPort(tower, port))
             return true;
     }
     if (error)
