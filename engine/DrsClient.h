@@ -98,6 +98,12 @@ struct AddEntryObject {
     QString dn;
     QUuid guid;
     QList<QPair<quint32, QList<QByteArray>>> attributes;
+    // This is the object that *is* this DSA — its CN=NTDS Settings. Its
+    // objectGUID is the DSA GUID a source resolves a repsTo through, so a
+    // source that stores a different one leaves this DC unnamed and
+    // un-notified; the caller reads the identity the source actually used back
+    // from the reply for this entry.
+    bool isSelf = false;
 };
 
 // DsAddEntry (opnum 17) level 2 (drsuapi_DsAddEntryRequest2): the handle, the
@@ -107,10 +113,15 @@ struct AddEntryObject {
 // array, then each attribute's value array, then the value bytes themselves.
 QByteArray addEntryRequest(const QByteArray &handle, const AddEntryObject &object);
 
-// Reads the WERROR of a DsAddEntry reply. The out counter (level and the added
-// identities) is not decoded: a caller that had to know which GUID the source
-// stored would be reading its own request back.
-bool parseAddEntryReply(const QByteArray &stub, quint32 *werr);
+// Reads a DsAddEntry reply: its WERROR, and, when asked, the identities the
+// source reports for the objects it created. The reply is level 3 — the out
+// level, the counter's discriminant, the null `id`, the error-data version and
+// its referent, then the object count and array — and its error data is a v1
+// record followed by the array of `{guid, sid}` the source stored. Those GUIDs
+// are not necessarily the ones the request asked for, which is the whole point
+// of reading them: `objects` receives them in the order the reply lists them.
+bool parseAddEntryReply(const QByteArray &stub, quint32 *werr,
+                        QList<QUuid> *objects = nullptr);
 
 // DsReplicaUpdateRefs (opnum 4) level 1: the handle, the naming context as a
 // DSNAME, the destination DSA's GUID, the name that resolves to it — its GUID
@@ -179,10 +190,13 @@ public:
 
     // DsAddEntry (17): create `object` in the peer's directory. `werr` carries
     // the call's own status — a source that already holds the object answers
-    // with an "exists" error, which the caller reads as published. false means
-    // the call could not be made or its reply could not be read.
+    // with an "exists" error, which the caller reads as published. `created`,
+    // when given, receives the identities the source reports: a source that
+    // keeps its own objectGUID rather than the identifier's says so here and
+    // nowhere else. false means the call could not be made or its reply could
+    // not be read.
     bool addEntry(const DrsWire::AddEntryObject &object, quint32 *werr = nullptr,
-                  QString *error = nullptr);
+                  QString *error = nullptr, QList<QUuid> *created = nullptr);
 
     // Any other opnum, for the calls this class does not model yet.
     bool call(quint16 opnum, const QByteArray &stub, QByteArray *replyStub,

@@ -1368,7 +1368,7 @@ QByteArray addEntryRequest(const QByteArray &handle, const AddEntryObject &objec
     return stub;
 }
 
-bool parseAddEntryReply(const QByteArray &stub, quint32 *werr)
+bool parseAddEntryReply(const QByteArray &stub, quint32 *werr, QList<QUuid> *objects)
 {
     // The WERROR is the reply's last word, not its first. A 4.24.7 refusal is
     // 48 bytes and opens with the out level (0x3) and the union's discriminant
@@ -1379,6 +1379,24 @@ bool parseAddEntryReply(const QByteArray &stub, quint32 *werr)
     if (!werr || stub.size() < 4)
         return false;
     *werr = readLe32(stub, stub.size() - 4);
+
+    if (!objects)
+        return true;
+    objects->clear();
+    // The reply carries no handle: it opens with the out level. Measured from a
+    // 4.24.7 acceptance — level 3, the counter's discriminant 3, a null `id`,
+    // the error-data version 1 and its referent, then the count and the array's
+    // referent, and the identity the source stored at offset 48. One object per
+    // call is what this client sends, and the SID that follows the GUID is the
+    // one an empty SID takes, so no stride is claimed here.
+    constexpr int kFirstIdentityAt = 48;
+    if (readLe32(stub, 0) != 3 || readLe32(stub, 4) != 3)
+        return true; // not the counter this reader knows: WERROR only
+    if (readLe32(stub, 20) != 1 || stub.size() < kFirstIdentityAt + 16)
+        return true;
+    if (*werr != 0)
+        return true; // a refusal's counter names the objects it would have made
+    objects->append(guidFromBytes(stub.mid(kFirstIdentityAt, 16)));
     return true;
 }
 
@@ -1966,14 +1984,14 @@ bool DrsClient::updateRefs(const QString &ncDn, const QUuid &destDsa,
 }
 
 bool DrsClient::addEntry(const DrsWire::AddEntryObject &object, quint32 *werr,
-                         QString *error)
+                         QString *error, QList<QUuid> *created)
 {
     QByteArray reply;
     if (!callInternal(17, QStringLiteral("DsAddEntry"),
                       DrsWire::addEntryRequest(m_handle, object), &reply, error))
         return false;
     quint32 status = 0;
-    if (!DrsWire::parseAddEntryReply(reply, &status)) {
+    if (!DrsWire::parseAddEntryReply(reply, &status, created)) {
         if (error)
             *error = QStringLiteral("DsAddEntry reply could not be parsed");
         return false;

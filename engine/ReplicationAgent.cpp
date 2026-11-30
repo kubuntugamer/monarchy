@@ -280,14 +280,35 @@ int ReplicationAgent::pullOnce(QString *error)
         for (const DrsWire::AddEntryObject &object : m_publishObjects) {
             quint32 werr = 0;
             QString step;
+            QList<QUuid> reported;
             // Each object is its own call, and one the source will not take does
             // not hold back the rest: the Server object and its NTDS Settings
             // object are created separately, and a source that already holds
             // the Server object still has to be given the DSA beneath it.
-            if (!client.addEntry(object, &werr, &step)) {
+            if (!client.addEntry(object, &werr, &step, &reported)) {
                 if (failure.isEmpty())
                     failure = step;
                 continue;
+            }
+            // The identity is the source's to keep: the DSA GUID a source
+            // records in its repsTo is looked up as the objectGUID of this
+            // DC's CN=NTDS Settings, and a source that stores one of its own
+            // choosing — as 4.24.7 does — leaves that reference naming an
+            // object nothing can resolve, so it never queues this partner a
+            // DsReplicaSync. Reading back what the source used and adopting it
+            // keeps the two halves of the announcement pointing at one object.
+            if (object.isSelf && !reported.isEmpty() && reported.first() != m_dsaGuid) {
+                const QString domainSuffix = m_dsaName.section(QStringLiteral("_msdcs."), 1);
+                m_dsaGuid = reported.first();
+                if (!domainSuffix.isEmpty())
+                    m_dsaName = m_dsaGuid.toString(QUuid::WithoutBraces).toLower()
+                        + QStringLiteral("._msdcs.") + domainSuffix;
+                // The registration named the old identity, so it has to be made
+                // again: the reference the source holds and the object it holds
+                // have to name the same DSA.
+                m_registered = false;
+                emit published(QStringLiteral("%1 stored as %2; the DSA GUID follows it")
+                                   .arg(m_dsaName, m_dsaGuid.toString(QUuid::WithoutBraces)));
             }
             // A source that already holds the object is one this DSA published
             // to before: the identity is the same, so the object is this DC's.

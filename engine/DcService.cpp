@@ -1375,9 +1375,9 @@ bool DcService::start(const QString &dcDir)
                 continue;
             DrsWire::AddEntryObject entry;
             entry.dn = object.id;
-            entry.guid = object.id.compare(ntdsDn, Qt::CaseInsensitive) == 0
-                ? ownDsa
-                : QUuid::createUuidV5(ownDsa, QByteArrayLiteral("server"));
+            entry.isSelf = object.id.compare(ntdsDn, Qt::CaseInsensitive) == 0;
+            entry.guid = entry.isSelf ? ownDsa
+                                      : QUuid::createUuidV5(ownDsa, QByteArrayLiteral("server"));
             entry.attributes = Drs::addEntryAttributes(object);
             if (!entry.attributes.isEmpty())
                 own.append(entry);

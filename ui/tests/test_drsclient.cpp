@@ -1685,9 +1685,9 @@ private slots:
     void theAddEntryResultIsTheRepliesLastWord()
     {
         const QByteArray accepted = QByteArray::fromHex(
-            "030000000300000000000000010000002400020001000000280002000100000000000000"
-            "000000000000000001000000c64f473815ec9448868a34c188d0515a0000000000000000"
-            "000000000000000000000000000000000000000000000000");
+            "0300000003000000000000000100000024000200010000002800020001000000"
+            "00000000000000000000000001000000c64f473815ec9448868a34c188d0515a"
+            "0000000000000000000000000000000000000000000000000000000000000000");
         const QByteArray refused = QByteArray::fromHex(
             "0300000003000000000000000100000024000200000000000000000001000000ee200000"
             "0000000000000000ee200000");
@@ -1695,10 +1695,23 @@ private slots:
         QCOMPARE(refused.size(), 48);
 
         quint32 werr = 0xdeadbeefu;
-        QVERIFY(DrsWire::parseAddEntryReply(accepted, &werr));
+        QList<QUuid> created;
+        QVERIFY(DrsWire::parseAddEntryReply(accepted, &werr, &created));
         QCOMPARE(werr, 0u);
-        QVERIFY(DrsWire::parseAddEntryReply(refused, &werr));
+        // The identity the source stored. It is not the one the request asked
+        // for — 4.24.7 keeps its own — which is why the reply carries it.
+        QCOMPARE(created.size(), 1);
+        QCOMPARE(created.first(),
+                 QUuid::fromString(QStringLiteral("38474fc6-ec15-4894-868a-34c188d0515a")));
+        // The request asked for 1e7950dc-66eb-58f8-8a16-f789d4ecf489, which is
+        // the uuid5 the Server object's identity is derived from; the source
+        // kept its own instead.
+        QVERIFY(created.first() != QUuid::fromString(QStringLiteral("1e7950dc-66eb-58f8-8a16-f789d4ecf489")));
+
+        created.clear();
+        QVERIFY(DrsWire::parseAddEntryReply(refused, &werr, &created));
         QCOMPARE(werr, 0x20eeu); // WERR_DS_INTERNAL_FAILURE: already published
+        QVERIFY(created.isEmpty());
 
         werr = 0xdeadbeefu;
         QVERIFY(!DrsWire::parseAddEntryReply(QByteArray(3, '\0'), &werr));
