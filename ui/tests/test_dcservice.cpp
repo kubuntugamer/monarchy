@@ -219,6 +219,7 @@ private slots:
     void readsEveryShapeOfForwardersKey();
     void writerAndReaderAgreeOnForwarders();
     void keepsReplicaLinkAsAConnectionObject();
+    void theIntervalLineNamesTheHostThePullUses();
     void kccAddsTheConnectionASecondDcInTheSiteNeeds();
     void usesTheConfiguredPortWhenTheLinkNamesThePartnerByName();
     void aReplicaSyncNotificationStartsAPull();
@@ -644,6 +645,112 @@ void DcServiceTest::keepsReplicaLinkAsAConnectionObject()
 // it at both ends. This drives the daemon-side wiring that the topology unit
 // cases cannot see: the pass at start-up, the message it reports, and the link
 // landing in the store as a generated connection object.
+// The stored link wins over replicaHost, so a start-up that announced both would
+// print "Pulling replication from <dc.conf's host> every Ns" directly above the
+// line saying the pull goes to the link instead. Only one of the two statements
+// can be true, and the interval is the part that stops applying: the link brings
+// its own schedule.
+void DcServiceTest::theIntervalLineNamesTheHostThePullUses()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    ProvisionConfig config;
+    config.realm = QStringLiteral("ORDER.EXAMPLE.ORG");
+    config.netbiosDomain = QStringLiteral("ORDER");
+    config.adminPassword = QStringLiteral("Secret123!");
+    config.targetDir = dir.path();
+    config.devPorts = true;
+    const ProvisionResult result = provisionDomain(config);
+    QVERIFY2(result.ok, qPrintable(result.error));
+    moveTakenPorts(dir.path());
+
+    // A link to one host, stored by the first run the way an administrator's
+    // DsReplicaAdd would leave it.
+    const QString linkedAddress = QStringLiteral("127.0.0.1:1039");
+    {
+        DcService service;
+        QVERIFY2(service.start(dir.path()), "the daemon refused to start on a fresh directory");
+        DrsServer *drs = service.findChild<DrsServer *>();
+        QVERIFY2(drs, "the running service has no DRSUAPI endpoint");
+        const QByteArray handle = drs->handleCall(0, bindRequest()).mid(64, 20);
+        QCOMPARE(readLe32(drs->handleCall(5, replicaAddRequest(handle, service.baseDn(), linkedAddress)),
+                          0),
+                 quint32(0));
+        service.stop();
+    }
+
+    // dc.conf then names a different partner. It is only a seed for a store with
+    // no link, so neither its host nor its interval may be announced as the pull.
+    const QString configuredHost = QStringLiteral("127.0.0.2");
+    {
+        QSettings conf(dir.path() + QStringLiteral("/dc.conf"), QSettings::IniFormat);
+        conf.setValue(QStringLiteral("replicaHost"), configuredHost);
+        conf.setValue(QStringLiteral("replicaPort"), 1038);
+        conf.setValue(QStringLiteral("replicaIntervalSeconds"), 5);
+        conf.sync();
+    }
+
+    DcService restarted;
+    QSignalSpy messages(&restarted, &DcService::statusMessage);
+    QVERIFY2(restarted.start(dir.path()),
+             "the daemon refused to start again on the directory holding the link");
+    const QStringList spoken = spokenMessages(messages);
+    restarted.stop();
+
+    bool precedence = false;
+    for (const QString &line : spoken) {
+        QVERIFY2(!line.startsWith(QStringLiteral("Pulling replication from")),
+                 qPrintable(QStringLiteral("the interval line still claims dc.conf's partner: %1")
+                                .arg(line)));
+        if (line.contains(QStringLiteral("is only used while")))
+            precedence = true;
+    }
+    QVERIFY2(precedence,
+             qPrintable(QStringLiteral("no precedence line: %1")
+                            .arg(spoken.join(QStringLiteral(" | ")))));
+
+    // And with no link in the store the seed is what pulls, so the line has to
+    // come back — otherwise the fix would only be a sentence that never prints.
+    // A directory of its own keeps this half clear of the listeners the run
+    // above has just closed.
+    QTemporaryDir seededDir;
+    QVERIFY(seededDir.isValid());
+    {
+        ProvisionConfig seededConfig = config;
+        seededConfig.realm = QStringLiteral("SEED.EXAMPLE.ORG");
+        seededConfig.netbiosDomain = QStringLiteral("SEED");
+        seededConfig.targetDir = seededDir.path();
+        const ProvisionResult seeded = provisionDomain(seededConfig);
+        QVERIFY2(seeded.ok, qPrintable(seeded.error));
+        moveTakenPorts(seededDir.path());
+    }
+    {
+        QSettings conf(seededDir.path() + QStringLiteral("/dc.conf"), QSettings::IniFormat);
+        conf.setValue(QStringLiteral("replicaHost"), configuredHost);
+        conf.setValue(QStringLiteral("replicaPort"), 1038);
+        conf.setValue(QStringLiteral("replicaIntervalSeconds"), 5);
+        conf.sync();
+    }
+    {
+        DcService seeded;
+        QSignalSpy seededMessages(&seeded, &DcService::statusMessage);
+        QVERIFY2(seeded.start(seededDir.path()),
+                 "the daemon refused to start on a directory with only a seeded partner");
+        const QStringList lines = spokenMessages(seededMessages);
+        seeded.stop();
+        bool announced = false;
+        for (const QString &line : lines) {
+            if (line.startsWith(QStringLiteral("Pulling replication from"))
+                && line.contains(configuredHost))
+                announced = true;
+        }
+        QVERIFY2(announced,
+                 qPrintable(QStringLiteral("the seed's interval was never announced: %1")
+                                .arg(lines.join(QStringLiteral(" | ")))));
+    }
+}
+
 void DcServiceTest::kccAddsTheConnectionASecondDcInTheSiteNeeds()
 {
     QTemporaryDir dir;

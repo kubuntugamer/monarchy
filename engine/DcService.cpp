@@ -1500,9 +1500,6 @@ bool DcService::start(const QString &dcDir)
         m_replicaSchedule.clear();
         m_replicaFlags = 0;
         armReplicaTimer();
-        emit statusMessage(tr("Pulling replication from %1 every %2s.")
-                               .arg(m_replicationAgent->source())
-                               .arg(m_replicaIntervalSeconds));
     }
 
     // Topology first, then the links: a partner another DC published in this
@@ -1525,6 +1522,24 @@ bool DcService::start(const QString &dcDir)
     loadReplicaLinks();
     // The other direction: a replica that announced itself stays a replica.
     loadReplicaDestinations();
+
+    // The interval governs only a pull dc.conf seeded; a restored link brings its
+    // own schedule. Announcing both above the store would name a cadence the pull
+    // does not use, so this is said once the links have had their say — and only
+    // when dc.conf's host is still the one being pulled from.
+    if (!m_configuredReplicaHost.isEmpty()) {
+        QString configuredName;
+        quint16 configuredPort = 0;
+        ReplicaTopology::splitAddress(m_configuredReplicaHost, &configuredName, &configuredPort);
+        QString pullingName;
+        quint16 pullingPort = 0;
+        ReplicaTopology::splitAddress(m_replicationAgent->source(), &pullingName, &pullingPort);
+        if (pullingName.compare(configuredName, Qt::CaseInsensitive) == 0) {
+            emit statusMessage(tr("Pulling replication from %1 every %2s.")
+                                   .arg(m_replicationAgent->source())
+                                   .arg(m_replicaIntervalSeconds));
+        }
+    }
 
     // When neither dc.conf nor the store names a partner, the agent stays idle
     // (empty source) and no timer is armed. Report that so the administrator can
