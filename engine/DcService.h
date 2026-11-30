@@ -155,6 +155,9 @@ private:
     // This DC's own host name, as dc.conf names it: the Server object it
     // publishes, and the one the KCC must not link to itself.
     QString m_dcHost;
+    // replicaHost as dc.conf names it. It seeds the pull at start-up, and a link
+    // the store holds takes over from it, so the daemon says so when they differ.
+    QString m_configuredReplicaHost;
 };
 
 #endif // DCSERVICE_H

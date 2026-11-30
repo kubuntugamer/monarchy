@@ -279,6 +279,27 @@ void DcService::loadReplicaLinks()
                                .arg(restored.size())
                                .arg(restored.size() == 1 ? QString() : QStringLiteral("s")));
     }
+
+    // A link is a connection object, which is the partner AD replicates from;
+    // replicaHost only seeds the pull for a store that holds none. An operator
+    // who edits dc.conf after a promotion therefore changes nothing, and that is
+    // worth a line: otherwise the file is the obvious place to look and the
+    // running partner the one place the change does not reach.
+    const QString pullingFrom = m_replicationAgent ? m_replicationAgent->source() : QString();
+    if (!restored.isEmpty() && !m_configuredReplicaHost.isEmpty()) {
+        QString configuredName;
+        quint16 configuredPort = 0;
+        ReplicaTopology::splitAddress(m_configuredReplicaHost, &configuredName, &configuredPort);
+        QString pullingName;
+        quint16 pullingPort = 0;
+        ReplicaTopology::splitAddress(pullingFrom, &pullingName, &pullingPort);
+        if (pullingName.compare(configuredName, Qt::CaseInsensitive) != 0) {
+            emit statusMessage(
+                tr("Replication partner is the link to %1; replicaHost in dc.conf (%2) is only "
+                   "used while the directory holds no link naming a partner.")
+                    .arg(pullingFrom, m_configuredReplicaHost));
+        }
+    }
 }
 
 void DcService::armReplicaTimer()
@@ -1470,6 +1491,7 @@ bool DcService::start(const QString &dcDir)
             });
 
     const QString replicaHost = dcConfig.value(QStringLiteral("replicaHost")).toString();
+    m_configuredReplicaHost = replicaHost.trimmed();
     if (!replicaHost.isEmpty()) {
         m_replicationAgent->setSource(
             replicaHost, quint16(dcConfig.value(QStringLiteral("replicaPort"), 0).toInt()));
