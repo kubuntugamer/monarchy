@@ -2881,6 +2881,12 @@ void DrsServer::setAuthenticator(Rpc::Authenticator authenticator)
     m_rpc->setAuthenticator(authenticator);
 }
 
+void DrsServer::setKerberosAcceptor(Rpc::KerberosAcceptor acceptor,
+                                    Rpc::KerberosFinisher finisher)
+{
+    m_rpc->setKerberosAcceptor(std::move(acceptor), std::move(finisher));
+}
+
 bool DrsServer::listen(quint16 port, const QHostAddress &address)
 {
     return m_rpc->listen(port, address);

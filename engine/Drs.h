@@ -119,6 +119,10 @@ public:
                         const QString &dnsDomain);
     void setObjectProvider(std::function<QList<DirectoryObject>()> provider);
     void setAuthenticator(Rpc::Authenticator authenticator);
+    // A partner binds this endpoint sealed and with a Kerberos ticket, which
+    // the RPC layer hands to the KDC's acceptor: the same AP-REQ path SAMR
+    // answers, so one realm credential opens both.
+    void setKerberosAcceptor(Rpc::KerberosAcceptor acceptor, Rpc::KerberosFinisher finisher);
     void setInvocationId(const QUuid &invocationId) { m_invocationId = invocationId; }
     void setSourceDsaGuid(const QUuid &guid) { m_sourceDsaGuid = guid; }
 

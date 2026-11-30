@@ -11,6 +11,7 @@
 #include "Kpasswd.h"
 #include "LdapServer.h"
 #include "Lsad.h"
+#include "MachineJoin.h"
 #include "Netlogon.h"
 #include "Srvsvc.h"
 #include "Browser.h"
@@ -39,6 +40,48 @@
 #include "ReplicationAgent.h"
 #include "TrustPassword.h"
 #include "resultsmodel.h"
+
+namespace {
+
+// The secret this DC's machine account is keyed with, on both sides of a join.
+// It is generated once and kept beside the administrator's verifier, never
+// rolled on a start: the peer's KDC seals a ticket for the DSA with the key it
+// derived from this secret, and a new secret would make every such ticket one
+// this DC could not open.
+QString machineSecret(const QString &secretsPath, QString *error)
+{
+    QJsonObject secrets;
+    QFile file(secretsPath);
+    if (!secretsPath.isEmpty() && file.open(QIODevice::ReadOnly)) {
+        secrets = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+    }
+    const QString stored = secrets.value(QStringLiteral("machinePassword")).toString();
+    if (!stored.isEmpty())
+        return stored;
+    if (secretsPath.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("no secrets file to keep the machine password in");
+        return {};
+    }
+    // One character from each class the domain policy counts, then the same
+    // thirty character secret a trust is given: a password this DC sets for
+    // itself is never one its own policy would refuse.
+    const QString generated = QStringLiteral("Aa1!") + TrustPassword::generate();
+    secrets.insert(QStringLiteral("machinePassword"), generated);
+    QFile out(secretsPath);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (error)
+            *error = QStringLiteral("cannot write %1").arg(secretsPath);
+        return {};
+    }
+    out.write(QJsonDocument(secrets).toJson(QJsonDocument::Indented));
+    out.close();
+    QFile::setPermissions(secretsPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    return generated;
+}
+
+} // namespace
 
 DcService::DcService(QObject *parent)
     : QObject(parent)
@@ -881,6 +924,43 @@ bool DcService::start(const QString &dcDir)
         }
     }
 
+    // The DRS service principal. A partner asks its own KDC for a ticket to
+    // E3514235-4B06-11D1-AB04-00C04FC2DCD2/<DSA GUID>/<domain> before it binds
+    // this DC's replication endpoint, and the KDC seals that ticket with the key
+    // of whichever account its directory holds the name on. 4.24.7 registers
+    // exactly that three-part name, and no two-part one, on its own DC's
+    // computer account; this DC registers the same name on its own.
+    {
+        const QString account =
+            dcHost.section(QLatin1Char('.'), 0, 0).toUpper() + QLatin1Char('$');
+        const QString drsSpn =
+            MachineJoin::drsServicePrincipalName(ownDsaGuid(), dnsDomain);
+        for (const DirectoryObject &object : m_ldapServer->objects()) {
+            if (object.attributes.value(QStringLiteral("sAMAccountName"))
+                    .compare(account, Qt::CaseInsensitive) != 0)
+                continue;
+            QStringList spns = Krb5::servicePrincipalNames(object);
+            bool haveDrs = false;
+            for (const QString &spn : spns) {
+                if (spn.compare(drsSpn, Qt::CaseInsensitive) == 0)
+                    haveDrs = true;
+            }
+            if (haveDrs || drsSpn.isEmpty())
+                continue;
+            spns.append(drsSpn);
+            if (!m_ldapServer->modifyObject(
+                    object.id, {{QStringLiteral("servicePrincipalName"),
+                                 joinAttributeValues(spns)}})) {
+                emit statusMessage(
+                    tr("Could not add the %1 service principal.").arg(drsSpn));
+            } else {
+                if (!m_storePath.isEmpty())
+                    m_ldapServer->saveToFile(m_storePath);
+                emit statusMessage(tr("Added the %1 service principal.").arg(drsSpn));
+            }
+        }
+    }
+
     // Kerberos change password (RFC 3244) on 464, the port the zone's
     // `_kpasswd` locator records name. The password is written through the same
     // path an LDAP or SAMR change takes, so the new password works for
@@ -1036,7 +1116,9 @@ bool DcService::start(const QString &dcDir)
     m_samrServer->setAuthenticator(authenticator);
     // Kerberos over RPC: the bind carries an AP-REQ that the KDC accepts, and
     // the per-call tokens are sealed under the acceptor subkey it hands back.
-    m_samrServer->setKerberosAcceptor(
+    // Every endpoint a DC serves is opened by the same realm credential, so the
+    // SAMR, LSA and replication endpoints share this one acceptor.
+    const Rpc::KerberosAcceptor kerberosAcceptor =
         [this](const QByteArray &apReq, Rpc::KerberosContext *context, QString *error) {
             Kdc::ApResult result;
             if (!m_kdc->acceptDceApReq(apReq, &result, error))
@@ -1050,11 +1132,13 @@ bool DcService::start(const QString &dcDir)
             context->recvSeq = result.recvSeq;
             context->sendSeq = result.sendSeq;
             return true;
-        },
+        };
+    const Rpc::KerberosFinisher kerberosFinisher =
         [this](const QByteArray &token, const Rpc::KerberosContext &context, QString *error) {
             return m_kdc->finishDceApReq(token, context.key, context.etype, context.ticketKey,
                                          context.ticketEtype, context.sendSeq, error);
-        });
+        };
+    m_samrServer->setKerberosAcceptor(kerberosAcceptor, kerberosFinisher);
     const int samrPort = dcConfig.value(QStringLiteral("samrPort"), 1035).toInt();
     if (!m_samrServer->listen(quint16(samrPort), rpcAddress)) {
         emit statusMessage(tr("SAMR endpoint failed to listen on port %1.").arg(samrPort));
@@ -1225,6 +1309,10 @@ bool DcService::start(const QString &dcDir)
         return m_ldapServer->objects() + m_ldapServer->tombstones();
     });
     m_drsServer->setAuthenticator(authenticator);
+    // A partner binds this endpoint sealed and carries a Kerberos ticket its own
+    // KDC minted, so the acceptor is the one that opens a sealed SAMR bind: the
+    // same AP-REQ path, the same realm credential.
+    m_drsServer->setKerberosAcceptor(kerberosAcceptor, kerberosFinisher);
     connect(m_drsServer, &DrsServer::requestReceived, this,
             [this](const QString &operation) { emit statusMessage(operation); });
     // A notification is a request to pull now, not a lifecycle call to
@@ -1327,9 +1415,101 @@ bool DcService::start(const QString &dcDir)
                     .arg(replicaSecretsPath));
         }
     }
+    const QString replicaUser = dcConfig.value(QStringLiteral("replicaUser")).toString();
     m_replicationAgent->setCredentials(
         dcConfig.value(QStringLiteral("replicaDomain"), krbRealm.netbios).toString(),
-        dcConfig.value(QStringLiteral("replicaUser")).toString(), replicaPassword);
+        replicaUser, replicaPassword);
+
+    // --- This DC's machine account on the partner ---------------------------
+    // The ticket a sealed DRS bind carries is minted by the partner's KDC, and
+    // that KDC looks the service principal up in the partner's own directory.
+    // A domain this DC joined by copying a store has never written its machine
+    // account there, so it writes it now: the account, with the password this
+    // DC also keys itself with, and the service principal the KDC looks for.
+    // This is the join half of promotion — the same write `net ads join` makes
+    // before a machine becomes a controller — and it is idempotent: an account
+    // the peer already holds keeps its password and only gains the names it
+    // lacks.
+    if (!replicaPassword.isEmpty() && !replicaUser.isEmpty() && !m_baseDn.isEmpty()) {
+        QString peerHost;
+        quint16 peerPort = 0;
+        ReplicaTopology::splitAddress(
+            dcConfig.value(QStringLiteral("replicaHost")).toString().trimmed(),
+            &peerHost, &peerPort);
+        Q_UNUSED(peerPort)
+        const quint16 peerLdapPort =
+            quint16(dcConfig.value(QStringLiteral("replicaLdapPort"), 389).toUInt());
+        const QString account =
+            m_dcHost.section(QLatin1Char('.'), 0, 0).toUpper() + QLatin1Char('$');
+        const QList<DirectoryObject> objects = m_ldapServer->objects();
+        int ownIndex = -1;
+        for (int i = 0; i < objects.size(); ++i) {
+            if (objects.at(i).attributes.value(QStringLiteral("sAMAccountName"))
+                    .compare(account, Qt::CaseInsensitive) == 0) {
+                ownIndex = i;
+                break;
+            }
+        }
+        if (!peerHost.isEmpty() && ownIndex >= 0) {
+            const DirectoryObject &own = objects.at(ownIndex);
+            QString secretError;
+            const QString machinePassword = machineSecret(replicaSecretsPath, &secretError);
+            if (machinePassword.isEmpty()) {
+                emit statusMessage(
+                    tr("This DC has no machine password to join with: %1").arg(secretError));
+            } else {
+                // The local half first: the same secret, the same salt and so
+                // the same AES keys the peer's KDC derives from it. Written only
+                // when they differ, because a start that changes nothing must
+                // not roll the machine's password.
+                DirectoryObject expected = own;
+                Krb5::storePasswordKeys(expected, machinePassword, krbRealm.realm, account);
+                if (expected.attributes.value(QStringLiteral("aes256Key"))
+                    != own.attributes.value(QStringLiteral("aes256Key"))) {
+                    LdapServer::ModifyChange change;
+                    change.operation = 2; // replace
+                    change.type = QStringLiteral("unicodePwd");
+                    change.values = QStringList{machinePassword};
+                    change.rawValue = machinePassword.toUtf8();
+                    const int result = m_ldapServer->applyModify(own.id, {change});
+                    if (result != 0) {
+                        emit statusMessage(
+                            tr("Could not key this DC's machine account (%1).").arg(result));
+                    } else {
+                        if (!m_storePath.isEmpty())
+                            m_ldapServer->saveToFile(m_storePath);
+                        emit statusMessage(
+                            tr("Keyed this DC's machine account from its own secret."));
+                    }
+                }
+
+                MachineJoin::Peer peer;
+                peer.host = peerHost;
+                peer.port = peerLdapPort;
+                // A simple bind names the account the way its realm does; an
+                // operator who gave a distinguished name keeps it.
+                peer.bindDn = replicaUser.contains(QLatin1Char('='))
+                                  ? replicaUser
+                                  : (replicaUser.contains(QLatin1Char('@'))
+                                         ? replicaUser
+                                         : replicaUser + QLatin1Char('@') + krbRealm.realm);
+                peer.bindPassword = replicaPassword;
+                QString joinError;
+                const MachineJoin::Result join = MachineJoin::ensure(
+                    peer, own.id, own.name, account,
+                    own.attributes.value(QStringLiteral("dNSHostName")),
+                    Krb5::servicePrincipalNames(own), machinePassword, &joinError);
+                if (!join.ok) {
+                    emit statusMessage(
+                        tr("Could not register this DC's machine account on %1: %2")
+                            .arg(peer.host, joinError));
+                } else {
+                    emit statusMessage(tr("Machine account on %1: %2")
+                                           .arg(peer.host, join.detail));
+                }
+            }
+        }
+    }
     // A DC holds three naming contexts and replicates all of them: its own
     // domain, and the forest's configuration and schema partitions. The roots
     // are in the store's root DSE attributes, so the list follows the tree

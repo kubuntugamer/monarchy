@@ -97,6 +97,8 @@ add_library(monarchy-ui-core STATIC
     ../engine/Smb2.h
     ../engine/Smb2.cpp
     ../engine/Smb3Crypto.cpp
+    ../engine/MachineJoin.h
+    ../engine/MachineJoin.cpp
     ../engine/Drs.h
     ../engine/Drs.cpp
     ../engine/DrsClient.h
@@ -572,6 +574,21 @@ if(BUILD_TESTING)
         monarchy-ui-core
         Qt6::Test
         Qt6::Core
+    )
+
+    add_executable(monarchy-machinejoin-tests
+        tests/test_machinejoin.cpp
+    )
+
+    target_link_libraries(monarchy-machinejoin-tests PRIVATE
+        monarchy-ui-core
+        Qt6::Test
+        Qt6::Core
+    )
+
+    add_test(NAME monarchy-machinejoin-tests COMMAND monarchy-machinejoin-tests)
+    set_tests_properties(monarchy-machinejoin-tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
     )
 
     add_test(NAME monarchy-drsclient-tests COMMAND monarchy-drsclient-tests)

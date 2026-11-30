@@ -41,6 +41,12 @@ QByteArray resign(const QByteArray &pac, const Keys &keys);
 // Verifies the server and KDC signatures; returns false on any damage.
 bool verify(const QByteArray &pac, const Keys &keys);
 
+// Verifies the server signature alone. A service that does not hold the
+// issuing KDC's krbtgt key cannot check the KDC signature, and the PAC is only
+// reachable inside a ticket sealed with the service key, so the server
+// signature is what such a service is able to prove.
+bool verifyServer(const QByteArray &pac, const Keys &keys);
+
 // AuthorizationData carrying the PAC as AD-IF-RELEVANT { AD-WIN2K-PAC }.
 QByteArray authorizationData(const QByteArray &pac);
 // Pulls the PAC back out of an EncTicketPart's authorization-data.

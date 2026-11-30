@@ -272,6 +272,38 @@ bool LdapClient::open(const QString &host, quint16 port, QString *error, int tim
     return true;
 }
 
+bool LdapClient::startTls(QString *error, int timeoutMs)
+{
+    // ExtendedRequest [APPLICATION 23] naming the StartTLS OID.
+    QByteArray inner;
+    writeTLV(inner, 0x80, QByteArrayLiteral("1.3.6.1.4.1.1466.20037"));
+    QByteArray msg;
+    writeInt(msg, 0x02, m_nextId);
+    writeTLV(msg, 0x77, inner);
+    QByteArray packet;
+    writeTLV(packet, 0x30, msg);
+    if (!sendMessage(packet))
+        return false;
+
+    int code = -1;
+    if (!waitResult(0x78, &code, timeoutMs, error)) // ExtendedResponse [APPLICATION 24]
+        return false;
+    if (code != 0) {
+        if (error)
+            *error = QStringLiteral("StartTLS refused with result %1").arg(code);
+        return false;
+    }
+
+    m_socket.setPeerVerifyMode(QSslSocket::QueryPeer);
+    m_socket.startClientEncryption();
+    if (!m_socket.waitForEncrypted(timeoutMs)) {
+        if (error)
+            *error = QStringLiteral("TLS handshake failed: %1").arg(m_socket.errorString());
+        return false;
+    }
+    return true;
+}
+
 bool LdapClient::bind(const QString &dn, const QString &password, QString *error)
 {
     QByteArray inner;
@@ -437,13 +469,26 @@ QList<LdapClient::Entry> LdapClient::search(const QString &base, int scope, cons
 
 bool LdapClient::add(const QString &dn, const QMap<QString, QStringList> &attrs, QString *error)
 {
+    QMap<QString, QList<QByteArray>> raw;
+    for (auto it = attrs.begin(); it != attrs.end(); ++it) {
+        QList<QByteArray> values;
+        for (const QString &v : it.value())
+            values.append(v.toUtf8());
+        raw.insert(it.key(), values);
+    }
+    return add(dn, raw, error);
+}
+
+bool LdapClient::add(const QString &dn, const QMap<QString, QList<QByteArray>> &attrs,
+                     QString *error)
+{
     QByteArray inner;
     writeTLV(inner, 0x04, dn.toUtf8());
     QByteArray attrSeq;
     for (auto it = attrs.begin(); it != attrs.end(); ++it) {
         QByteArray vals;
-        for (const QString &v : it.value())
-            writeTLV(vals, 0x04, v.toUtf8());
+        for (const QByteArray &v : it.value())
+            writeTLV(vals, 0x04, v);
         QByteArray set;
         writeTLV(set, 0x31, vals); // SET OF
         QByteArray attr;
@@ -471,15 +516,29 @@ bool LdapClient::add(const QString &dn, const QMap<QString, QStringList> &attrs,
     return true;
 }
 
-bool LdapClient::modify(const QString &dn, const QMap<QString, QStringList> &replace, QString *error)
+bool LdapClient::modify(const QString &dn, const QMap<QString, QStringList> &replace,
+                        QString *error)
+{
+    QMap<QString, QList<QByteArray>> raw;
+    for (auto it = replace.begin(); it != replace.end(); ++it) {
+        QList<QByteArray> values;
+        for (const QString &v : it.value())
+            values.append(v.toUtf8());
+        raw.insert(it.key(), values);
+    }
+    return modify(dn, raw, error);
+}
+
+bool LdapClient::modify(const QString &dn, const QMap<QString, QList<QByteArray>> &replace,
+                        QString *error)
 {
     QByteArray inner;
     writeTLV(inner, 0x04, dn.toUtf8());
     QByteArray changes;
     for (auto it = replace.begin(); it != replace.end(); ++it) {
         QByteArray vals;
-        for (const QString &v : it.value())
-            writeTLV(vals, 0x04, v.toUtf8());
+        for (const QByteArray &v : it.value())
+            writeTLV(vals, 0x04, v);
         QByteArray set;
         writeTLV(set, 0x31, vals);
         QByteArray mod;

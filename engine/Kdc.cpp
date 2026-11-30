@@ -1457,6 +1457,23 @@ bool Kdc::verifyServicePac(const OpenedTicket &ticket, const Krb5::Principal &se
             break;
         }
     }
+    // This store holds a krbtgt of its own, so a ticket a peer's KDC issued
+    // carries a KDC signature made with a key this DC does not have — it can
+    // only be checked by a holder of the issuing KDC's secret. What remains
+    // checkable is the server signature, and it is the one that matters here:
+    // the PAC is only reachable from inside a ticket sealed with this service's
+    // key, so a server signature that matches proves the PAC was placed there
+    // by a KDC that holds that key.
+    bool serverOnly = false;
+    if (!verified) {
+        Pac::Keys keys;
+        keys.serviceKey = service.keyFor(ticket.ticketEtype);
+        keys.serviceEtype = ticket.ticketEtype;
+        if (Pac::verifyServer(pac, keys)) {
+            verified = true;
+            serverOnly = true;
+        }
+    }
     if (!verified) {
         if (error)
             *error = QStringLiteral("PAC signature check failed");
@@ -1464,7 +1481,12 @@ bool Kdc::verifyServicePac(const OpenedTicket &ticket, const Krb5::Principal &se
     }
     if (pacOut)
         *pacOut = pac;
-    emit requestReceived(QStringLiteral("Kerberos PAC verified: %1 bytes").arg(pac.size()));
+    emit requestReceived(
+        serverOnly
+            ? QStringLiteral("Kerberos PAC server signature verified, KDC signature not checked: "
+                             "this DC holds no copy of the issuing KDC's krbtgt key (%1 bytes)")
+                  .arg(pac.size())
+            : QStringLiteral("Kerberos PAC verified: %1 bytes").arg(pac.size()));
     return true;
 }
 
