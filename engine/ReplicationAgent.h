@@ -128,6 +128,11 @@ signals:
     // Publishing failed and will be retried on the next completed pull. Said
     // once per distinct failure, so a five-second interval does not repeat it.
     void publicationFailed(const QString &detail);
+    // The source stored an identity of its own for this DSA's NTDS Settings
+    // object, and the registration now names that one. Everything that names
+    // this DSA from outside — the GUID CNAME a partner resolves, above all —
+    // has to move with it.
+    void identityAdopted(const QUuid &guid);
 
 private:
     QString m_host;

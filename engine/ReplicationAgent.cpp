@@ -307,6 +307,7 @@ int ReplicationAgent::pullOnce(QString *error)
                 // again: the reference the source holds and the object it holds
                 // have to name the same DSA.
                 m_registered = false;
+                emit identityAdopted(m_dsaGuid);
                 emit published(QStringLiteral("%1 stored as %2; the DSA GUID follows it")
                                    .arg(m_dsaName, m_dsaGuid.toString(QUuid::WithoutBraces)));
             }

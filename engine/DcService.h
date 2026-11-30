@@ -120,6 +120,11 @@ private:
     // object, so a partner's DSA replicated into the store is never mistaken
     // for it.
     QString ownNtdsSettingsDn() const;
+    // The GUID this DSA is known by: the objectGUID of that object, which is
+    // what a source looks a repsTo up by. Read from the directory, not derived
+    // from dc.conf, because a source that stores an identity of its own on
+    // publish replicates it back here.
+    QUuid ownDsaGuid() const;
     // The NTDS Settings object of this DSA: the parent a connection object is
     // written under, found in the store rather than spelled out from dc.conf.
     QString ntdsSettingsDn() const;
@@ -155,6 +160,9 @@ private:
     // This DC's own host name, as dc.conf names it: the Server object it
     // publishes, and the one the KCC must not link to itself.
     QString m_dcHost;
+    // domainSid as dc.conf states it, the input to the derived DSA GUID used
+    // when the directory holds no objectGUID for this DC's NTDS Settings.
+    QString m_domainSid;
     // replicaHost as dc.conf names it. It seeds the pull at start-up, and a link
     // the store holds takes over from it, so the daemon says so when they differ.
     QString m_configuredReplicaHost;

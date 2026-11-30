@@ -87,6 +87,24 @@ QString DcService::ownNtdsSettingsDn() const
     return ntdsSettingsDn();
 }
 
+QUuid DcService::ownDsaGuid() const
+{
+    const QString selfDn = ownNtdsSettingsDn();
+    if (m_ldapServer && !selfDn.isEmpty()) {
+        for (const DirectoryObject &object : m_ldapServer->objects()) {
+            if (object.id.compare(selfDn, Qt::CaseInsensitive) != 0)
+                continue;
+            const QUuid stored(object.attributes.value(QStringLiteral("objectGUID")));
+            if (!stored.isNull())
+                return stored;
+        }
+    }
+    // Nothing has told this DC what its identity is yet, so it derives one the
+    // way it always did. The first publish replaces it with whatever the source
+    // stores, and that value arrives here through the configuration NC.
+    return Drs::sourceDsaGuid(m_domainSid, m_dcHost.section(QLatin1Char('.'), 0, 0).toUpper());
+}
+
 void DcService::synchronizeTopology()
 {
     if (!m_ldapServer || !m_drsServer)
@@ -664,6 +682,7 @@ bool DcService::start(const QString &dcDir)
     const QString dcHost = dcConfig.value(QStringLiteral("dcHost"),
                                           QStringLiteral("dc1.") + dnsDomain).toString();
     m_dcHost = dcHost;
+    m_domainSid = dcConfig.value(QStringLiteral("domainSid"), QString()).toString();
     const QString dcIp = dcConfig.value(QStringLiteral("dcIp"),
                                         QStringLiteral("127.0.0.1")).toString();
     // A development DC keeps its RPC endpoints — SAMR, LSAD, Netlogon, DRSR and
@@ -1348,13 +1367,25 @@ bool DcService::start(const QString &dcDir)
             [this](const QString &summary) { emit statusMessage(summary); });
     connect(m_replicationAgent, &ReplicationAgent::publicationFailed, this,
             [this](const QString &detail) { emit statusMessage(detail); });
+    // A source that stored an identity of its own for this DC has just named it,
+    // and a partner resolves <guid>._msdcs.<domain> before it can dial: the
+    // CNAME that answers that name is the derived identity's until this point.
+    connect(m_replicationAgent, &ReplicationAgent::identityAdopted, this,
+            [this](const QUuid &guid) {
+                if (!m_dnsServer || guid.isNull())
+                    return;
+                if (!m_dnsServer->publishDsaAlias(guid.toString(QUuid::WithoutBraces), m_dcHost))
+                    return;
+                QString zoneError;
+                if (!m_zonePath.isEmpty() && !m_dnsServer->saveZone(m_zonePath, &zoneError))
+                    emit statusMessage(tr("Could not persist the repaired zone: %1").arg(zoneError));
+            });
     // After a completed pull this DC tells its source it replicates from it,
     // naming itself the way AD does: its DSA GUID as a CNAME under _msdcs, not
     // an address, so the source resolves a name and gets the port from the
     // endpoint mapper.
     {
-        const QUuid ownDsa = Drs::sourceDsaGuid(
-            krbRealm.domainSid, dcHost.section(QLatin1Char('.'), 0, 0).toUpper());
+        const QUuid ownDsa = ownDsaGuid();
         const QString ownDsaName = ownDsa.toString(QUuid::WithoutBraces).toLower()
             + QStringLiteral("._msdcs.") + dnsDomain;
         m_replicationAgent->setRegistration(ownDsa, ownDsaName);
@@ -1932,11 +1963,9 @@ bool DcService::start(const QString &dcDir)
     const bool reverseRepaired = m_dnsServer->repairReverseZone(dcHost, dcIp);
     // The DSA's GUID CNAME is the name a partner is given when it is told to
     // replicate from this DC, so it is published beside the locators.
-    const QUuid ownDsaGuid = Drs::sourceDsaGuid(
-        dcConfig.value(QStringLiteral("domainSid")).toString(),
-        dcHost.section(QLatin1Char('.'), 0, 0).toUpper());
+    const QUuid ownDsa = ownDsaGuid();
     const bool aliasPublished =
-        m_dnsServer->publishDsaAlias(ownDsaGuid.toString(QUuid::WithoutBraces), dcHost);
+        m_dnsServer->publishDsaAlias(ownDsa.toString(QUuid::WithoutBraces), dcHost);
     if (addressRepaired || locatorsRepaired || reverseRepaired || aliasPublished) {
         QString zoneError;
         if (!m_zonePath.isEmpty() && !m_dnsServer->saveZone(m_zonePath, &zoneError))
