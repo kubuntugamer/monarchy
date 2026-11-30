@@ -92,6 +92,14 @@ QString attributeNameForId(quint32 attid);
 quint32 attributeIdForName(const QString &name); // case-insensitive
 quint8 attributeSyntaxForId(quint32 attid);
 
+// The attribute set a DsAddEntry call carries for one object: objectClass as
+// the drsuapi_DsObjectClassId words a GetNCChanges reply would carry it in, and
+// every other attribute in the syntax its ATTID names. This is the writer half
+// of the same table attrValues serves a pull from, and it is what lets this DC
+// publish its own Server and NTDS Settings objects on a source that has never
+// heard of it.
+QList<QPair<quint32, QList<QByteArray>>> addEntryAttributes(const DirectoryObject &object);
+
 // Stable per-DC identity, derived from the domain SID and DC name so cursors
 // and GUID checks survive a restart without a store write.
 QUuid invocationId(const QString &domainSid, const QString &dcName);

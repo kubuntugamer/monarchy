@@ -268,6 +268,57 @@ int ReplicationAgent::pullOnce(QString *error)
 
     m_cycles += cycles;
 
+    // The source can only ask this DC to pull when it knows which DSA this is,
+    // and it learns that from the configuration objects a DC publishes about
+    // itself. Create them on the source once, after a pull has completed: a
+    // DsReplicaUpdateRefs that names a DSA the source has no object for is a
+    // reference it cannot resolve, and a source that cannot resolve a partner
+    // never queues it a DsReplicaSync.
+    if (!m_published && !m_publishObjects.isEmpty()) {
+        int created = 0;
+        QString failure;
+        for (const DrsWire::AddEntryObject &object : m_publishObjects) {
+            quint32 werr = 0;
+            QString step;
+            // Each object is its own call, and one the source will not take does
+            // not hold back the rest: the Server object and its NTDS Settings
+            // object are created separately, and a source that already holds
+            // the Server object still has to be given the DSA beneath it.
+            if (!client.addEntry(object, &werr, &step)) {
+                if (failure.isEmpty())
+                    failure = step;
+                continue;
+            }
+            // A source that already holds the object is one this DSA published
+            // to before: the identity is the same, so the object is this DC's.
+            // 0x20ee is what 4.24.7 answers for an object it holds — its dsdb
+            // reports the clash as an internal failure rather than naming it —
+            // so it is counted as published and the refusal is not repeated.
+            if (werr == 0x00000000u                      // ERROR_SUCCESS
+                || werr == 0x00002071u                   // ERROR_DS_OBJ_STRING_NAME_EXISTS
+                || werr == 0x000020eeu                   // WERR_DS_INTERNAL_FAILURE, for a held object
+                || werr == 0x000001f5u) {                // ERROR_OBJECT_ALREADY_EXISTS
+                ++created;
+                continue;
+            }
+            if (failure.isEmpty())
+                failure = QStringLiteral("DsAddEntry for %1 was refused with 0x%2")
+                              .arg(object.dn)
+                              .arg(werr, 8, 16, QLatin1Char('0'));
+        }
+        if (created == m_publishObjects.size()) {
+            m_published = true;
+            emit published(QStringLiteral("published %1 object(s) of %2 in %3's configuration")
+                               .arg(created)
+                               .arg(m_dsaName, dialed));
+        } else if (failure != m_announcedPublishFailure) {
+            m_announcedPublishFailure = failure;
+            emit publicationFailed(
+                QStringLiteral("Publishing this DSA's objects on %1 failed: %2")
+                    .arg(dialed, failure));
+        }
+    }
+
     // The reverse link, once: a DC that has taken changes from a source tells
     // that source it replicates from it, which is the announcement AD keeps as
     // the source's repsTo and what a stock Samba join sends as DsReplicaUpdateRefs.

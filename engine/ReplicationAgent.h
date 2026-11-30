@@ -67,6 +67,17 @@ public:
     // repsTo. Left unset, the agent only pulls.
     void setRegistration(const QUuid &dsaGuid, const QString &dsaName);
 
+    // This DSA's own objects — the Server and NTDS Settings entries the source
+    // needs to have, in its own configuration, before it can name this DC as a
+    // replication partner. Published with DsAddEntry on the first completed
+    // pull. Without them the source records the repsTo this agent registers and
+    // still cannot resolve the DSA it names, so it never sends it a
+    // DsReplicaSync.
+    void setPublishObjects(const QList<DrsWire::AddEntryObject> &objects)
+    {
+        m_publishObjects = objects;
+    }
+
     QString source() const;
     QStringList namingContexts() const { return m_ncs; }
     quint64 lastUsn() const { return m_cursors.value(m_ncs.value(0), 0); }
@@ -111,6 +122,12 @@ signals:
     void pulled(const QString &summary);
     void registered(const QString &summary);
     void registrationFailed(const QString &detail);
+    // The DSA's own objects were created on the source (or were already
+    // there). Said once per agent, with the count that landed.
+    void published(const QString &summary);
+    // Publishing failed and will be retried on the next completed pull. Said
+    // once per distinct failure, so a five-second interval does not repeat it.
+    void publicationFailed(const QString &detail);
 
 private:
     QString m_host;
@@ -133,6 +150,9 @@ private:
     QString m_dsaName;
     bool m_registrationSet = false;
     bool m_registered = false;
+    QList<DrsWire::AddEntryObject> m_publishObjects;
+    bool m_published = false;
+    QString m_announcedPublishFailure;
     // The ATTIDs the source served that this client has no name for, as last
     // reported: a pull names them once rather than on every interval.
     QSet<quint32> m_unnamedReported;

@@ -9,6 +9,7 @@
 #include <QObject>
 #include <QSet>
 #include <QString>
+#include <QUuid>
 
 #include "Ntlm.h"
 #include "resultsmodel.h"
@@ -90,6 +91,27 @@ bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *obje
 // one rather than a note.
 constexpr quint32 kUpdateRefsAddWrite = 0x0000001cu;
 
+// One object a DsAddEntry call creates: the DN and GUID that name it, and its
+// attributes as ATTID/value pairs where each value is already the bytes a
+// GetNCChanges reply would carry for it (MS-DRSR drsuapi_DsAttributeValue).
+struct AddEntryObject {
+    QString dn;
+    QUuid guid;
+    QList<QPair<quint32, QList<QByteArray>>> attributes;
+};
+
+// DsAddEntry (opnum 17) level 2 (drsuapi_DsAddEntryRequest2): the handle, the
+// level, the request union's referent, then one DsReplicaObjectListItem with no
+// successor. Every pointee is deferred past the structure that names it, in the
+// order the pointers were written — the identifier first, then the attribute
+// array, then each attribute's value array, then the value bytes themselves.
+QByteArray addEntryRequest(const QByteArray &handle, const AddEntryObject &object);
+
+// Reads the WERROR of a DsAddEntry reply. The out counter (level and the added
+// identities) is not decoded: a caller that had to know which GUID the source
+// stored would be reading its own request back.
+bool parseAddEntryReply(const QByteArray &stub, quint32 *werr);
+
 // DsReplicaUpdateRefs (opnum 4) level 1: the handle, the naming context as a
 // DSNAME, the destination DSA's GUID, the name that resolves to it — its GUID
 // CNAME under _msdcs — and the options word, then the two deferred bodies in
@@ -154,6 +176,13 @@ public:
     // sends instead of DsReplicaAdd.
     bool updateRefs(const QString &ncDn, const QUuid &destDsa, const QString &destDsaName,
                     quint32 options, QString *error = nullptr);
+
+    // DsAddEntry (17): create `object` in the peer's directory. `werr` carries
+    // the call's own status — a source that already holds the object answers
+    // with an "exists" error, which the caller reads as published. false means
+    // the call could not be made or its reply could not be read.
+    bool addEntry(const DrsWire::AddEntryObject &object, quint32 *werr = nullptr,
+                  QString *error = nullptr);
 
     // Any other opnum, for the calls this class does not model yet.
     bool call(quint16 opnum, const QByteArray &stub, QByteArray *replyStub,

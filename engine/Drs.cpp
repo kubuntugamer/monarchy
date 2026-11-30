@@ -448,6 +448,64 @@ QList<QByteArray> encodeAttributeValues(quint32 attid, const QString &text)
     return out;
 }
 
+// Built here, next to the encoders it uses, but declared in namespace Drs: a
+// client that publishes this DSA's own objects needs the same attribute bytes a
+// pull would carry for them.
+QList<QPair<quint32, QList<QByteArray>>> addEntryAttributesBytes(const DirectoryObject &object)
+{
+    QList<QPair<quint32, QList<QByteArray>>> attrs;
+
+    // objectClass travels as class id words, most specific first, which is the
+    // reverse of the order the store keeps the chain in.
+    QList<QByteArray> classes;
+    const QStringList chain = object.attributes.value(QStringLiteral("objectClass"))
+                                  .split(QLatin1Char(';'), Qt::SkipEmptyParts);
+    for (auto it = chain.crbegin(); it != chain.crend(); ++it) {
+        const quint32 classId = Drs::classIdForClass(it->trimmed());
+        if (classId == 0)
+            continue;
+        QByteArray value;
+        putLe32(value, classId);
+        classes.append(value);
+    }
+    if (!classes.isEmpty())
+        attrs.append(qMakePair(kAttidObjectClass, classes));
+
+    // invocationId is a GUID carried as sixteen octets, and the store holds it
+    // as a UUID string, so the octet-string path (hex) would misread it.
+    const QByteArray invocation =
+        guidBytes(QUuid(object.attributes.value(QStringLiteral("invocationId"))));
+    const QUuid invocationGuid(
+        QUuid::fromRfc4122(invocation)); // null when the store carries none
+    if (!invocationGuid.isNull())
+        attrs.append(qMakePair(Drs::attributeIdForName(QStringLiteral("invocationId")),
+                               QList<QByteArray>{invocation}));
+
+    // Everything else: the text the store keeps, encoded the way its syntax
+    // says. Attributes with no syntax here, and the ones this store derives
+    // rather than holds (name, distinguishedName, whenChanged), stay out.
+    static const QStringList kCarried = {QStringLiteral("cn"), QStringLiteral("dNSHostName"),
+                                         QStringLiteral("options"),
+                                         QStringLiteral("hasMasterNCs")};
+    for (const QString &name : kCarried) {
+        const QString text = object.attributes.value(name);
+        if (text.isEmpty())
+            continue;
+        const quint32 attid = Drs::attributeIdForName(name);
+        if (attid == 0)
+            continue;
+        QList<QByteArray> values;
+        for (const QString &part : text.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+            const QList<QByteArray> encoded = encodeAttributeValues(attid, part.trimmed());
+            for (const QByteArray &value : encoded)
+                values.append(value);
+        }
+        if (!values.isEmpty())
+            attrs.append(qMakePair(attid, values));
+    }
+    return attrs;
+}
+
 // Attribute values served for one object, aligned to the canonical attids.
 // Password material (unicodePwd, supplementalCredentials) is deliberately not
 // served: this DC offers replication-level conformance, not secret export.
@@ -2688,6 +2746,11 @@ quint8 attributeSyntaxForId(quint32 attid)
 {
     const auto it = attributesById().constFind(attid);
     return it == attributesById().constEnd() ? quint8(0) : it.value()->syntax;
+}
+
+QList<QPair<quint32, QList<QByteArray>>> addEntryAttributes(const DirectoryObject &object)
+{
+    return addEntryAttributesBytes(object);
 }
 
 quint32 classIdForClass(const QString &className)

@@ -1344,6 +1344,10 @@ bool DcService::start(const QString &dcDir)
             [this](const QString &summary) { emit statusMessage(summary); });
     connect(m_replicationAgent, &ReplicationAgent::registrationFailed, this,
             [this](const QString &detail) { emit statusMessage(detail); });
+    connect(m_replicationAgent, &ReplicationAgent::published, this,
+            [this](const QString &summary) { emit statusMessage(summary); });
+    connect(m_replicationAgent, &ReplicationAgent::publicationFailed, this,
+            [this](const QString &detail) { emit statusMessage(detail); });
     // After a completed pull this DC tells its source it replicates from it,
     // naming itself the way AD does: its DSA GUID as a CNAME under _msdcs, not
     // an address, so the source resolves a name and gets the port from the
@@ -1354,6 +1358,31 @@ bool DcService::start(const QString &dcDir)
         const QString ownDsaName = ownDsa.toString(QUuid::WithoutBraces).toLower()
             + QStringLiteral("._msdcs.") + dnsDomain;
         m_replicationAgent->setRegistration(ownDsa, ownDsaName);
+
+        // The same identity has to exist in the source's configuration, or the
+        // repsTo it records names a DSA the source cannot look up. A DC
+        // publishes itself as a Server object and its NTDS Settings object; the
+        // DSA's GUID is the one just computed, and the Server object's is
+        // derived from it so a restart publishes the same identity instead of a
+        // second server.
+        const QString ntdsDn = ownNtdsSettingsDn();
+        const int comma = ntdsDn.indexOf(QLatin1Char(','));
+        const QString serverDn = comma > 0 ? ntdsDn.mid(comma + 1) : QString();
+        QList<DrsWire::AddEntryObject> own;
+        for (const DirectoryObject &object : m_ldapServer->objects()) {
+            if (object.id.compare(serverDn, Qt::CaseInsensitive) != 0
+                && object.id.compare(ntdsDn, Qt::CaseInsensitive) != 0)
+                continue;
+            DrsWire::AddEntryObject entry;
+            entry.dn = object.id;
+            entry.guid = object.id.compare(ntdsDn, Qt::CaseInsensitive) == 0
+                ? ownDsa
+                : QUuid::createUuidV5(ownDsa, QByteArrayLiteral("server"));
+            entry.attributes = Drs::addEntryAttributes(object);
+            if (!entry.attributes.isEmpty())
+                own.append(entry);
+        }
+        m_replicationAgent->setPublishObjects(own);
     }
 
     m_replicaIntervalSeconds =

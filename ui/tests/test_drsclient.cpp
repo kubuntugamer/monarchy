@@ -1591,6 +1591,119 @@ private slots:
         QCOMPARE(stub.mid(nameAt + 12, nameBytes.size()), nameBytes);
     }
 
+    // DsAddEntry level 2 is the one operation whose layout could not be read off
+    // the IDL: the pointees are deferred in pointer order, and the order below
+    // is the one Samba 4.24.7's own NDR produces and ndrdump accepts. The offsets
+    // are absolute, so an edit that moves a field breaks this test even when the
+    // packer and the parser are changed together.
+    void theAddEntryStubFollowsTheMeasuredLayout()
+    {
+        DrsWire::AddEntryObject object;
+        object.dn = QStringLiteral("CN=NTDS Settings,CN=DC1,CN=Servers");
+        object.guid = QUuid::fromString(QStringLiteral("00112233-4455-6677-8899-aabbccddeeff"));
+        object.attributes = {
+            { 0x00090001u, { Ndr::utf16le(QStringLiteral("DC1") + QChar(u'\0')),
+                             Ndr::utf16le(QStringLiteral("DCX") + QChar(u'\0')) } },
+            { 0x0002000eu, { QByteArray("DC=corp,DC=example,DC=com\0", 24) } },
+        };
+
+        const QByteArray handle(20, '\x33');
+        const QByteArray stub = DrsWire::addEntryRequest(handle, object);
+        const auto word = [&stub](int at) -> quint32 {
+            if (at < 0 || at + 4 > stub.size())
+                return 0xdeadbeefu;
+            return quint32(quint8(stub.at(at))) | (quint32(quint8(stub.at(at + 1))) << 8)
+                | (quint32(quint8(stub.at(at + 2))) << 16)
+                | (quint32(quint8(stub.at(at + 3))) << 24);
+        };
+
+        // in place: the handle, the level and its discriminant, then the list
+        // item — a NULL successor, the identifier, the flags, the attribute
+        // count and the array.
+        QCOMPARE(stub.left(20), handle);
+        QCOMPARE(word(20), 2u);
+        QCOMPARE(word(24), 2u);
+        QCOMPARE(word(28), 0u); // next_object
+        QVERIFY(word(32) != 0); // the identifier's referent
+        QCOMPARE(word(36), 0u); // flags
+        QCOMPARE(word(40), 2u); // attribute count
+        QVERIFY(word(44) != 0); // the attribute array's referent
+
+        // the identifier: the DN array's size word, __ndr_size, the empty SID,
+        // the GUID, the 28-byte SID slot and the characters.
+        const QString dn = object.dn;
+        const quint32 units = quint32(dn.size() + 1);
+        QCOMPARE(word(48), units);
+        QCOMPARE(word(52), 2u * units + 56u);
+        QCOMPARE(word(56), 0u);
+        QByteArray guidBytes;
+        for (const int shift : { 0, 8, 16, 24 })
+            guidBytes.append(char((object.guid.data1 >> shift) & 0xff));
+        guidBytes.append(char(object.guid.data2 & 0xff));
+        guidBytes.append(char((object.guid.data2 >> 8) & 0xff));
+        guidBytes.append(char(object.guid.data3 & 0xff));
+        guidBytes.append(char((object.guid.data3 >> 8) & 0xff));
+        guidBytes.append(QByteArray(reinterpret_cast<const char *>(object.guid.data4), 8));
+        QCOMPARE(stub.mid(60, 16), guidBytes);
+        QCOMPARE(stub.mid(76, 28), QByteArray(28, '\0'));
+        QCOMPARE(word(104), units - 1);
+        QCOMPARE(stub.mid(108, int(units) * 2), Ndr::utf16le(dn + QChar(u'\0')));
+
+        // the attribute array's own count word, then every element's head in
+        // place: an ATTID, its value count and the referent to its values.
+        QCOMPARE(word(180), 2u);
+        QCOMPARE(word(184), 0x00090001u);
+        QCOMPARE(word(188), 2u);
+        QVERIFY(word(192) != 0);
+        QCOMPARE(word(196), 0x0002000eu);
+        QCOMPARE(word(200), 1u);
+        QVERIFY(word(204) != 0);
+
+        // then one attribute's value array, its value heads and its blobs, all
+        // before the next attribute's value array.
+        QCOMPARE(word(208), 2u);
+        QCOMPARE(word(212), 8u);
+        QVERIFY(word(216) != 0);
+        QCOMPARE(word(220), 8u);
+        QVERIFY(word(224) != 0);
+        QCOMPARE(word(228), 8u);
+        QCOMPARE(stub.mid(232, 8), Ndr::utf16le(QStringLiteral("DC1") + QChar(u'\0')));
+        QCOMPARE(word(240), 8u);
+        QCOMPARE(stub.mid(244, 8), Ndr::utf16le(QStringLiteral("DCX") + QChar(u'\0')));
+        QCOMPARE(word(252), 1u);
+        QCOMPARE(word(256), 24u);
+        QVERIFY(word(260) != 0);
+        QCOMPARE(word(264), 24u);
+        QCOMPARE(stub.mid(268, 24), QByteArray("DC=corp,DC=example,DC=com\0", 24));
+        QCOMPARE(stub.size(), 292);
+    }
+
+    // The reply's WERROR is its last word. Both stubs below are 4.24.7's own
+    // answers to a publish of a fresh nTDSDSA: the 96-byte one accepted the
+    // object (and carries the GUID it created), the 48-byte one refused an
+    // object the source already held.
+    void theAddEntryResultIsTheRepliesLastWord()
+    {
+        const QByteArray accepted = QByteArray::fromHex(
+            "030000000300000000000000010000002400020001000000280002000100000000000000"
+            "000000000000000001000000c64f473815ec9448868a34c188d0515a0000000000000000"
+            "000000000000000000000000000000000000000000000000");
+        const QByteArray refused = QByteArray::fromHex(
+            "0300000003000000000000000100000024000200000000000000000001000000ee200000"
+            "0000000000000000ee200000");
+        QCOMPARE(accepted.size(), 96);
+        QCOMPARE(refused.size(), 48);
+
+        quint32 werr = 0xdeadbeefu;
+        QVERIFY(DrsWire::parseAddEntryReply(accepted, &werr));
+        QCOMPARE(werr, 0u);
+        QVERIFY(DrsWire::parseAddEntryReply(refused, &werr));
+        QCOMPARE(werr, 0x20eeu); // WERR_DS_INTERNAL_FAILURE: already published
+
+        werr = 0xdeadbeefu;
+        QVERIFY(!DrsWire::parseAddEntryReply(QByteArray(3, '\0'), &werr));
+    }
+
     // A deletion reaches the other store through the same agent, and the store
     // keeps it as a tombstone rather than forgetting the object ever existed.
     void aPullAgentCarriesDeletions()

@@ -1291,6 +1291,97 @@ QByteArray updateRefsRequest(const QByteArray &handle, const QString &ncDn,
     return stub;
 }
 
+QByteArray addEntryRequest(const QByteArray &handle, const AddEntryObject &object)
+{
+    // The arrangement below is measured, not derived: the same structures packed
+    // with Samba 4.24.7's own NDR and then that stub read back with
+    //   ndrdump drsuapi drsuapi_DsAddEntry in --hex-input <hex>
+    // reports "pull returned Success" for one value, two values and four
+    // attributes, and three alternatives it rejects are named where they sit.
+    QByteArray stub = handle.left(kHandleSize);
+    if (stub.size() < kHandleSize)
+        stub.append(QByteArray(kHandleSize - stub.size(), '\0'));
+    putLe32(stub, 2); // level: V2 (drsuapi_DsAddEntryRequest2)
+    putLe32(stub, 2); // the union's discriminant: the level again
+
+    quint32 referent = 0x00020000;
+    const auto nextReferent = [&referent]() { return ++referent; };
+
+    // in place: the list item's NULL successor, the identifier, the flags, the
+    // attribute count and the attribute array. A stub that put the successor
+    // first read the identifier as NULL and ran off the end of the stub.
+    putLe32(stub, 0); // next_object: one object per call
+    const quint32 identifierReferent = nextReferent();
+    putLe32(stub, identifierReferent);
+    putLe32(stub, 0); // flags: no DRS_REPLICA_OBJECT_* bit is set here
+    putLe32(stub, quint32(object.attributes.size()));
+    const quint32 attributesReferent = nextReferent();
+    putLe32(stub, attributesReferent);
+
+    // the identifier: its DN array's own size word first, then __ndr_size — the
+    // body's length less that first word — the SID length, the GUID, the
+    // 28-byte dom_sid28 and the character count. The store's object has no SID
+    // of its own, so the SID is the empty one.
+    const QByteArray chars = Ndr::utf16le(object.dn + QChar(u'\0'));
+    const quint32 units = quint32(chars.size() / 2);
+    putLe32(stub, units);
+    putLe32(stub, 2u * units + 56);
+    putLe32(stub, 0); // SID length
+    stub.append(guidBytes(object.guid));
+    stub.append(QByteArray(28, '\0'));
+    putLe32(stub, units - 1);
+    stub.append(chars);
+    while (stub.size() % 4 != 0)
+        stub.append('\0');
+
+    // the attribute array: its own count word, then every element's head in
+    // place — an ATTID, its value count and the referent to its value array.
+    // Without that count word Samba read the first ATTID as the array size and
+    // said "Bad Array Size".
+    putLe32(stub, quint32(object.attributes.size()));
+    QList<quint32> valueArrays;
+    for (const auto &attribute : object.attributes) {
+        putLe32(stub, attribute.first);
+        putLe32(stub, quint32(attribute.second.size()));
+        valueArrays.append(nextReferent());
+        putLe32(stub, valueArrays.last());
+    }
+
+    // then, attribute by attribute, its value array — a count word and one head
+    // per value, being __ndr_size and the blob's referent — followed by those
+    // blobs, each a length word and its bytes padded to four. Samba reads one
+    // attribute's values and blobs before the next attribute's; writing every
+    // value array first and every blob after them is "Buffer Size Error".
+    for (const auto &attribute : object.attributes) {
+        putLe32(stub, quint32(attribute.second.size()));
+        for (const QByteArray &value : attribute.second) {
+            putLe32(stub, quint32(value.size()));
+            putLe32(stub, nextReferent());
+        }
+        for (const QByteArray &value : attribute.second) {
+            putLe32(stub, quint32(value.size()));
+            stub.append(value);
+            while (stub.size() % 4 != 0)
+                stub.append('\0');
+        }
+    }
+    return stub;
+}
+
+bool parseAddEntryReply(const QByteArray &stub, quint32 *werr)
+{
+    // The WERROR is the reply's last word, not its first. A 4.24.7 refusal is
+    // 48 bytes and opens with the out level (0x3) and the union's discriminant
+    // (0x3) — reading the first word made every answer, success included, look
+    // like a refusal of 0x3. Samba's own answer for an object it already holds
+    // is 0x20ee at the end, twice: once in the error info and once as the
+    // result.
+    if (!werr || stub.size() < 4)
+        return false;
+    *werr = readLe32(stub, stub.size() - 4);
+    return true;
+}
+
 bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *objects,
                             quint64 *usnHigh, bool *moreData, quint32 *werr,
                             QSet<quint32> *unnamedAttids, QList<DrsWire::LinkValue> *links)
@@ -1871,6 +1962,25 @@ bool DrsClient::updateRefs(const QString &ncDn, const QUuid &destDsa,
                          .arg(werr, 8, 16, QLatin1Char('0'));
         return false;
     }
+    return true;
+}
+
+bool DrsClient::addEntry(const DrsWire::AddEntryObject &object, quint32 *werr,
+                         QString *error)
+{
+    QByteArray reply;
+    if (!callInternal(17, QStringLiteral("DsAddEntry"),
+                      DrsWire::addEntryRequest(m_handle, object), &reply, error))
+        return false;
+    quint32 status = 0;
+    if (!DrsWire::parseAddEntryReply(reply, &status)) {
+        if (error)
+            *error = QStringLiteral("DsAddEntry reply could not be parsed");
+        return false;
+    }
+
+    if (werr)
+        *werr = status;
     return true;
 }
 
