@@ -180,10 +180,11 @@ int ReplicationAgent::pullOnce(QString *error)
     // The address the pull actually talks to, which is the one the summaries
     // below name: reporting the name a fallback replaced would describe a
     // connection that was never made.
-    const QString dialed = QStringLiteral("%1:%2").arg(host).arg(port == 0 ? m_epmPort : port);
-    if (fellBack && m_announcedFallback != dialed) {
-        m_announcedFallback = dialed;
-        emit sourceUnresolved(m_host, dialed);
+    QString dialed = QStringLiteral("%1:%2").arg(host).arg(port == 0 ? m_epmPort : port);
+    const QString announced = dialed;
+    if (fellBack && m_announcedFallback != announced) {
+        m_announcedFallback = announced;
+        emit sourceUnresolved(m_host, announced);
     }
 
     // A stock DC publishes more partitions than this tree starts with — its DNS
@@ -222,6 +223,11 @@ int ReplicationAgent::pullOnce(QString *error)
     QString step;
     if (!client.connectToPeer(&step))
         return fail(step);
+    // A port the mapper handed back is the endpoint the summaries below name.
+    // The mapper's own address is where discovery happened, not where DRS is
+    // spoken, and a reader checking discovery by hand would dial the wrong one.
+    if (port == 0)
+        dialed = QStringLiteral("%1:%2").arg(host).arg(client.peerPort());
     if (!client.bindInterface(&step)) {
         client.close();
         return fail(step);
