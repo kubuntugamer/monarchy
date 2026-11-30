@@ -75,6 +75,27 @@ QByteArray impacketLookupByInterface(const QByteArray &uuid, quint32 maxEntries 
     return stub;
 }
 
+// ept_lookup as a pidl-generated client marshals it, captured from samba 4.24.7
+// asking a mapper for DRSUAPI: every pointee written where its referent stands,
+// so the object's 16 bytes follow the object referent, the interface's 20 follow
+// the interface referent, and the handle is a bare 20-byte structure. 76 bytes,
+// which is the request this server answered with a bare status word until the
+// layout was measured.
+QByteArray pidlLookupByInterface(const QByteArray &uuid, quint32 maxEntries = 32)
+{
+    QByteArray stub;
+    appendLe32(stub, 1); // RPC_C_EP_MATCH_BY_IF
+    appendLe32(stub, 1); // object referent
+    stub.append(QByteArray(16, '\0')); // the object: no GUID
+    appendLe32(stub, 2); // interface referent
+    stub.append(uuid);
+    stub.append(QByteArray(4, '\0')); // major, minor
+    appendLe32(stub, 1);              // RPC_C_VERS_ALL
+    stub.append(QByteArray(20, '\0')); // the handle, inline
+    appendLe32(stub, maxEntries);
+    return stub;
+}
+
 // The same call as a client that marshals the handle as a pointer sends it: the
 // referent in the fixed part, the structure deferred behind everything else.
 QByteArray pointerLookupAll()
@@ -128,6 +149,7 @@ private slots:
     void pipeTowerNamesThePipeAndTheHost();
     void lookupAllReturnsEveryEntry();
     void lookupByInterfaceReturnsOnlyThatInterface();
+    void acceptsEveryPointeeInlineInArgumentOrder();
     void acceptsAHandleMarshalledAsAPointer();
     void pagesWhenMoreEntriesExistThanFit();
     void mapsAnInterfaceToItsTower();
@@ -209,6 +231,8 @@ void EpmTest::lookupAllReturnsEveryEntry()
 
     const QByteArray reply = server.handleCall(Epm::OpLookup, impacketLookupAll());
     QCOMPARE(readLe32At(reply, 20), 2u);              // num_ents
+    // 4.24.7 writes the array's three counts even though the IDL derives two of
+    // them from the request, so a decoder reads them where it expects them.
     QCOMPARE(readLe32At(reply, 24), 500u);            // MaximumCount
     QCOMPARE(readLe32At(reply, 28), 0u);              // Offset
     QCOMPARE(readLe32At(reply, 32), 2u);              // ActualCount
@@ -249,6 +273,19 @@ void EpmTest::lookupByInterfaceReturnsOnlyThatInterface()
         impacketLookupByInterface(QByteArray::fromHex("00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff")));
     QCOMPARE(readLe32At(unknown, 20), 0u);
     QCOMPARE(lastWord(unknown), 0u);
+}
+
+void EpmTest::acceptsEveryPointeeInlineInArgumentOrder()
+{
+    EpmServer server;
+    server.setEntries(testEntries());
+
+    const QByteArray request = pidlLookupByInterface(lsadUuid());
+    QCOMPARE(request.size(), 76);
+    const QByteArray reply = server.handleCall(Epm::OpLookup, request);
+    QCOMPARE(readLe32At(reply, 20), 1u);      // num_ents
+    QCOMPARE(readLe32At(reply, 36 + 24), 7u); // "lsarpc" + NUL
+    QCOMPARE(lastWord(reply), 0u);
 }
 
 void EpmTest::acceptsAHandleMarshalledAsAPointer()

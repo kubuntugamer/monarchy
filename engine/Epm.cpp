@@ -93,11 +93,19 @@ void appendProtocolFloor(QByteArray &tower, quint8 protocol, quint16 minor)
     appendFloor(tower, left, right);
 }
 
-// A lookup's request. The two clients that matter disagree about two things:
-// whether the entry handle is the 20-byte structure inline or a referent with
-// the structure deferred, and where an inlined interface id sits. Parsing tries
-// both and keeps the reading that consumes the stub exactly and yields a sane
-// maximum count.
+// A lookup's request. The clients that matter disagree about two things:
+// whether each pointer's pointee follows its referent at once or is deferred
+// behind the whole argument list, and where an inlined interface id sits.
+// Parsing tries every reading and keeps the one that consumes the stub exactly
+// and yields a sane maximum count:
+//
+//  * impacket: the interface id at its referent's position, the handle inline,
+//    the object last;
+//  * the deferred form: three referents, the scalars, then the pointees;
+//  * a stock 4.24.7 pidl client, measured: inquiry, object referent, the object
+//    itself, interface referent, the interface itself, the version option, the
+//    20-byte handle and the maximum count — every pointee inline in argument
+//    order, which is 76 bytes for a match-by-interface query.
 struct LookupArgs {
     quint32 inquiry = 0;
     bool objectPresent = false;
@@ -178,6 +186,47 @@ bool parseLookupForm(const QByteArray &stub, bool inlineForm, LookupArgs *args)
     return reader.remaining() >= 0 && reader.remaining() < 4;
 }
 
+// Every pointee written where its referent stands, in argument order. This is
+// what a pidl-generated client sends, and the order the object's 16 bytes and
+// the interface's 20 bytes appear in is the whole difference from the impacket
+// form, which puts the object after the maximum count.
+bool parseLookupInlinePointees(const QByteArray &stub, LookupArgs *args)
+{
+    Ndr::Reader reader(stub);
+    quint32 objectReferent = 0;
+    quint32 interfaceReferent = 0;
+    if (!reader.u32(&args->inquiry) || !reader.u32(&objectReferent))
+        return false;
+    args->objectPresent = objectReferent != 0;
+    if (args->objectPresent && !reader.bytes(16, &args->object))
+        return false;
+    if (!reader.u32(&interfaceReferent))
+        return false;
+    args->interfacePresent = interfaceReferent != 0;
+    if (args->interfacePresent
+        && (!reader.bytes(16, &args->uuid) || !reader.u16(&args->major)
+            || !reader.u16(&args->minor)))
+        return false;
+    if (!reader.u32(&args->versionOption))
+        return false;
+    QByteArray handle;
+    if (!reader.bytes(20, &handle))
+        return false;
+    args->handleAttributes = quint32(quint8(handle.at(0)));
+    args->handle = handle.mid(4, 16);
+    if (!reader.u32(&args->maxEntries))
+        return false;
+
+    args->inlineForm = true;
+    if (args->maxEntries == 0 || args->maxEntries > 4096)
+        return false;
+    if (args->inquiry > Epm::InquiryMatchByBoth)
+        return false;
+    if (args->versionOption > Epm::VersionUpTo)
+        return false;
+    return reader.remaining() >= 0 && reader.remaining() < 4;
+}
+
 bool parseLookup(const QByteArray &stub, LookupArgs *args)
 {
     LookupArgs inlineAttempt;
@@ -188,6 +237,11 @@ bool parseLookup(const QByteArray &stub, LookupArgs *args)
     LookupArgs pointerAttempt;
     if (parseLookupForm(stub, false, &pointerAttempt)) {
         *args = pointerAttempt;
+        return true;
+    }
+    LookupArgs orderedAttempt;
+    if (parseLookupInlinePointees(stub, &orderedAttempt)) {
+        *args = orderedAttempt;
         return true;
     }
     return false;
@@ -407,6 +461,7 @@ QByteArray EpmServer::lookup(const QByteArray &stub)
     if (offset >= total && total != 0) {
         // Past the end: the client is asking a handle it already exhausted.
         QByteArray reply(20, '\0');
+        putLe32(reply, 0); // num_ents
         putLe32(reply, Epm::StatusNoMoreEntries);
         return reply;
     }
