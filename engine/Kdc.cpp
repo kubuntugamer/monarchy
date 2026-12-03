@@ -1457,36 +1457,25 @@ bool Kdc::verifyServicePac(const OpenedTicket &ticket, const Krb5::Principal &se
             break;
         }
     }
-    // This store holds a krbtgt of its own, so a ticket a peer's KDC issued
-    // carries a KDC signature made with a key this DC does not have — it can
-    // only be checked by a holder of the issuing KDC's secret. What remains
-    // checkable is the server signature, and it is the one that matters here:
-    // the PAC is only reachable from inside a ticket sealed with this service's
-    // key, so a server signature that matches proves the PAC was placed there
-    // by a KDC that holds that key.
-    bool serverOnly = false;
-    if (!verified) {
-        Pac::Keys keys;
-        keys.serviceKey = service.keyFor(ticket.ticketEtype);
-        keys.serviceEtype = ticket.ticketEtype;
-        if (Pac::verifyServer(pac, keys)) {
-            verified = true;
-            serverOnly = true;
-        }
-    }
+    // Both signatures, or nothing: a server signature alone would let a PAC
+    // whose group list was edited in flight through, because it says nothing
+    // about which KDC wrote the membership. The krbtgt key this needs is
+    // replicated now — a pull carries krbtgt's own Kerberos keys — so a ticket
+    // a peer's KDC sealed is checked against the key that KDC signed with, and
+    // a PAC that cannot be checked is refused rather than trusted on the
+    // server signature.
     if (!verified) {
         if (error)
-            *error = QStringLiteral("PAC signature check failed");
+            *error = haveKrbtgt
+                         ? QStringLiteral("PAC signature check failed")
+                         : QStringLiteral("PAC cannot be checked: this DC holds no key for "
+                                          "krbtgt/%1")
+                               .arg(realm);
         return false;
     }
     if (pacOut)
         *pacOut = pac;
-    emit requestReceived(
-        serverOnly
-            ? QStringLiteral("Kerberos PAC server signature verified, KDC signature not checked: "
-                             "this DC holds no copy of the issuing KDC's krbtgt key (%1 bytes)")
-                  .arg(pac.size())
-            : QStringLiteral("Kerberos PAC verified: %1 bytes").arg(pac.size()));
+    emit requestReceived(QStringLiteral("Kerberos PAC verified: %1 bytes").arg(pac.size()));
     return true;
 }
 

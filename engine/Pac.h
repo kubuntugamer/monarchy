@@ -38,14 +38,11 @@ QByteArray build(const DirectoryObject &client, const QString &realm, const QStr
 // Re-signs an existing PAC for a new service (TGT -> service ticket).
 QByteArray resign(const QByteArray &pac, const Keys &keys);
 
-// Verifies the server and KDC signatures; returns false on any damage.
+// Verifies the server and KDC signatures; returns false on any damage. Both are
+// required: the server signature says who the ticket was for, the KDC signature
+// says which KDC wrote the group list, and only the second one is checked with
+// a key the service does not otherwise use.
 bool verify(const QByteArray &pac, const Keys &keys);
-
-// Verifies the server signature alone. A service that does not hold the
-// issuing KDC's krbtgt key cannot check the KDC signature, and the PAC is only
-// reachable inside a ticket sealed with the service key, so the server
-// signature is what such a service is able to prove.
-bool verifyServer(const QByteArray &pac, const Keys &keys);
 
 // AuthorizationData carrying the PAC as AD-IF-RELEVANT { AD-WIN2K-PAC }.
 QByteArray authorizationData(const QByteArray &pac);

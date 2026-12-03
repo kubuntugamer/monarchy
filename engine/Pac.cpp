@@ -540,22 +540,6 @@ bool verify(const QByteArray &pac, const Keys &keys)
     return !expectedKdc.isEmpty() && actualKdc == expectedKdc;
 }
 
-bool verifyServer(const QByteArray &pac, const Keys &keys)
-{
-    if (pac.size() < 8 || keys.serviceKey.isEmpty() || keys.serviceEtype == 0)
-        return false;
-    const int serverOffset = bufferOffset(pac, kServerChecksumType);
-    if (serverOffset < 0)
-        return false;
-    QByteArray forServer = pac;
-    clearSignature(forServer, kServerChecksumType);
-    clearSignature(forServer, kKdcChecksumType);
-    const QByteArray expected = signatureFor(forServer, keys, false);
-    if (expected.isEmpty() || forServer.size() < serverOffset + 4 + expected.size())
-        return false;
-    return pac.mid(serverOffset + 4, expected.size()) == expected;
-}
-
 QByteArray authorizationData(const QByteArray &pac)
 {
     // AuthorizationData ::= SEQUENCE OF AuthorizationDataElement, with

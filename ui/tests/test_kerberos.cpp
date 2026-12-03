@@ -1875,16 +1875,17 @@ void KerberosTest::pacIsSignedAndVerifiable()
     wrong.serviceKey = Krb5::randomKey(Krb5::kAes256);
     QVERIFY(!Pac::verify(pac, wrong));
 
-    // A ticket a peer's KDC issued: the service key is one this DC holds, the
-    // krbtgt key is not, so the KDC signature cannot be checked at all. The
-    // server signature still proves the PAC was put there by a KDC that holds
-    // this service's key, and it is what a verifier has left.
+    // A ticket a peer's KDC issued: the service key is one this DC holds, so
+    // the server signature checks out, and the KDC signature is the one that
+    // does not — which is exactly the case the KDC now refuses rather than
+    // accepting on the server signature alone. It can only be checked with the
+    // peer's krbtgt key, and that key replicates (a pull carries krbtgt's own
+    // Kerberos keys).
     Pac::Keys peerKdc = keys;
     peerKdc.kdcKey = Krb5::randomKey(Krb5::kAes256);
     QVERIFY(!Pac::verify(pac, peerKdc));
-    QVERIFY(Pac::verifyServer(pac, peerKdc));
-    QVERIFY(!Pac::verifyServer(pac, wrong));
-    QVERIFY(!Pac::verifyServer(tampered, peerKdc));
+    peerKdc.kdcKey = keys.kdcKey;
+    QVERIFY(Pac::verify(pac, peerKdc));
 
     const QByteArray wrapped = Pac::authorizationData(pac);
     QCOMPARE(Pac::extract(wrapped), pac);
