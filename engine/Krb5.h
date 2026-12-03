@@ -96,9 +96,13 @@ bool findTrustPrincipal(const QList<DirectoryObject> &objects, const QString &pe
 // Advances msDS-KeyVersionNumber by one, the way a DC does on every write that
 // replaces an account's key material: measured on Samba 4.24.7, two password
 // writes take an account from 1 to 2 and then to 3, even when the password is
-// unchanged. The attribute is marked constructed and not replicated in the
-// schema there (systemFlags 0x14), so it is each DC's own counter and never
-// arrives in a pull — a value the store lacks reads as the first version.
+// unchanged. The attribute is the DC's own: the schema marks it constructed and
+// operational (systemFlags 0x14, the bits tokenGroups and msDS-PrincipalName
+// carry too), no object of a pull carries its ATTID, and the number cannot be
+// recovered from the key material either — an account was taken from 1 to 9 and
+// its credential blob stopped growing at three key sets, so the count is state
+// this DC keeps and not something the wire tells it. A value the store lacks
+// reads as the first version.
 void bumpKeyVersion(DirectoryObject &object);
 
 // Stores the AES long-term keys derived from a password the same way AD does
