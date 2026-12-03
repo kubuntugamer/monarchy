@@ -230,6 +230,11 @@ void ProvisionerTest::buildsDomainFromScratch()
     QVERIFY(!ntds->attributes.value(QStringLiteral("invocationId"))
                  .contains(QLatin1Char('{')));
     QVERIFY(ntds->attributes.value(QStringLiteral("hasMasterNCs")).contains(result.baseDn));
+    // The name a partner's KCC reads, holding the same list, and the domain NC
+    // beside it: a DSA that publishes neither is one no other DC replicates from.
+    QCOMPARE(ntds->attributes.value(QStringLiteral("msDS-hasMasterNCs")),
+             ntds->attributes.value(QStringLiteral("hasMasterNCs")));
+    QCOMPARE(ntds->attributes.value(QStringLiteral("msDS-HasDomainNCs")), result.baseDn);
     QCOMPARE(domain->attributes.value(QStringLiteral("fSMORoleOwner")), ntdsDn);
     const DirectoryObject *schema =
         findByDn(objects, QStringLiteral("CN=Schema,CN=Configuration,%1").arg(result.baseDn));

@@ -794,6 +794,14 @@ ProvisionResult provisionDomain(const ProvisionConfig &config)
         ntds.attributes.insert(QStringLiteral("hasMasterNCs"),
                                QStringLiteral("%1; CN=Configuration,%1; CN=Schema,CN=Configuration,%1")
                                    .arg(b.baseDn));
+        // The newer spelling names the same list, and it is the one a partner's
+        // KCC reads to learn that this DSA holds a partition: an NTDS Settings
+        // object carrying only hasMasterNCs is one no other DC schedules a pull
+        // from. msDS-HasDomainNCs says which of them is the domain.
+        ntds.attributes.insert(QStringLiteral("msDS-hasMasterNCs"),
+                               QStringLiteral("%1; CN=Configuration,%1; CN=Schema,CN=Configuration,%1")
+                                   .arg(b.baseDn));
+        ntds.attributes.insert(QStringLiteral("msDS-HasDomainNCs"), b.baseDn);
     }
 
     // --- Schema NC -------------------------------------------------------

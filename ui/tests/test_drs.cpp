@@ -566,6 +566,65 @@ private slots:
     // are DsGetMemberships2 and DsReplicaVerifyObjects. Answering the wrong
     // numbers means a real client triggering replication is told the call is
     // unsupported.
+    // A DSA published to another domain has to say which naming contexts it
+    // masters, because that is what the partner's KCC reads before it will
+    // schedule a pull: Samba 4.24.7's own NTDS Settings carries
+    // msDS-hasMasterNCs (the newer name), hasMasterNCs and msDS-HasDomainNCs
+    // beside each other, and an object published with only the old name is one
+    // no partner ever builds a connection to.
+    void aPublishedDsaStatesTheNamingContextsItMasters()
+    {
+        DirectoryObject ntds;
+        ntds.id = QStringLiteral("CN=NTDS Settings,CN=TESTDC1,CN=Servers,"
+                                 "CN=Default-First-Site-Name,CN=Sites,"
+                                 "CN=Configuration,DC=sb,DC=test");
+        ntds.attributes.insert(QStringLiteral("objectClass"),
+                               QStringLiteral("top; nTDSDSA"));
+        ntds.attributes.insert(QStringLiteral("cn"), QStringLiteral("NTDS Settings"));
+        ntds.attributes.insert(QStringLiteral("options"), QStringLiteral("1"));
+        ntds.attributes.insert(QStringLiteral("hasMasterNCs"),
+                               QStringLiteral("DC=sb,DC=test; CN=Configuration,DC=sb,DC=test;"
+                                              " CN=Schema,CN=Configuration,DC=sb,DC=test"));
+
+        const QList<QPair<quint32, QList<QByteArray>>> attrs =
+            Drs::addEntryAttributes(ntds);
+        const auto valuesFor = [&attrs](const char *name) {
+            QList<QByteArray> values;
+            const quint32 attid = Drs::attributeIdForName(QString::fromLatin1(name));
+            for (const auto &attribute : attrs) {
+                if (attribute.first == attid)
+                    values = attribute.second;
+            }
+            return values;
+        };
+
+        // The same list under the name the KCC looks for, every value of it.
+        QCOMPARE(valuesFor("msDS-hasMasterNCs"), valuesFor("hasMasterNCs"));
+        QCOMPARE(valuesFor("msDS-hasMasterNCs").size(), 3);
+        // The domain NC is the suffix of this object's own DN, so a store that
+        // never held the attribute still publishes the right one.
+        const QList<QByteArray> domains = valuesFor("msDS-HasDomainNCs");
+        QCOMPARE(domains.size(), 1);
+        // In the encoding a DN carries, which is the same one the master list
+        // gives its leading entry (the domain) — compared as those bytes rather
+        // than as text, so the check is about which NC it names and not about
+        // how a name is packed.
+        QCOMPARE(domains.first(), valuesFor("msDS-hasMasterNCs").first());
+        // A store that already holds the newer spelling is published as it is
+        // rather than having the old one put back beside it.
+        DirectoryObject explicitNcs = ntds;
+        explicitNcs.attributes.insert(QStringLiteral("msDS-hasMasterNCs"),
+                                      QStringLiteral("DC=sb,DC=test; CN=Configuration,DC=sb,DC=test"));
+        const QList<QPair<quint32, QList<QByteArray>>> explicitAttrs =
+            Drs::addEntryAttributes(explicitNcs);
+        QList<QByteArray> explicitValues;
+        for (const auto &attribute : explicitAttrs) {
+            if (attribute.first == Drs::attributeIdForName(QStringLiteral("msDS-hasMasterNCs")))
+                explicitValues = attribute.second;
+        }
+        QCOMPARE(explicitValues.size(), 2);
+    }
+
     void replicaSyncAndUpdateRefsAnswerAtTheirSpecOpmums()
     {
         DrsServer server;

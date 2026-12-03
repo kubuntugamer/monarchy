@@ -487,6 +487,25 @@ QList<QPair<quint32, QList<QByteArray>>> addEntryAttributesBytes(const Directory
     static const QStringList kCarried = {QStringLiteral("cn"), QStringLiteral("dNSHostName"),
                                          QStringLiteral("options"),
                                          QStringLiteral("hasMasterNCs")};
+    // A DSA an outside DC has to know about states which naming contexts it
+    // masters in msDS-hasMasterNCs, and the KCC reads that name, not the older
+    // hasMasterNCs, before it will build a connection: Samba 4.24.7's own NTDS
+    // Settings carries both, with msDS-HasDomainNCs and a behaviour version
+    // beside them, and a DSA published with only hasMasterNCs is one no partner
+    // ever schedules a pull from. The value is the same list; a store that
+    // holds the newer spelling keeps it, and one written before this uses the
+    // older. The domain NC is the suffix of the NTDS Settings DN below the
+    // configuration NC, which is where this object sits by construction.
+    QString masterNcs = object.attributes.value(QStringLiteral("msDS-hasMasterNCs"));
+    if (masterNcs.isEmpty())
+        masterNcs = object.attributes.value(QStringLiteral("hasMasterNCs"));
+    QString domainNc = object.attributes.value(QStringLiteral("msDS-HasDomainNCs"));
+    if (domainNc.isEmpty()) {
+        const QString marker = QStringLiteral("CN=Configuration,");
+        const int at = object.id.indexOf(marker, 0, Qt::CaseInsensitive);
+        if (at > 0)
+            domainNc = object.id.mid(at + marker.size());
+    }
     for (const QString &name : kCarried) {
         const QString text = object.attributes.value(name);
         if (text.isEmpty())
@@ -498,6 +517,25 @@ QList<QPair<quint32, QList<QByteArray>>> addEntryAttributesBytes(const Directory
         for (const QString &part : text.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
             const QList<QByteArray> encoded = encodeAttributeValues(attid, part.trimmed());
             for (const QByteArray &value : encoded)
+                values.append(value);
+        }
+        if (!values.isEmpty())
+            attrs.append(qMakePair(attid, values));
+    }
+    for (const QPair<QString, QString> &extra :
+         {qMakePair(QStringLiteral("msDS-hasMasterNCs"), masterNcs),
+          qMakePair(QStringLiteral("msDS-HasDomainNCs"), domainNc)}) {
+        if (extra.second.isEmpty())
+            continue;
+        const quint32 attid = Drs::attributeIdForName(extra.first);
+        if (attid == 0)
+            continue;
+        QList<QByteArray> values;
+        for (const QString &part : extra.second.split(QLatin1Char(';'))) {
+            const QString nc = part.trimmed();
+            if (nc.isEmpty())
+                continue;
+            for (const QByteArray &value : encodeAttributeValues(attid, nc))
                 values.append(value);
         }
         if (!values.isEmpty())
