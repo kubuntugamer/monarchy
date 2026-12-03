@@ -989,6 +989,7 @@ private slots:
     void dceRpcFraming();
     void cfxUnwrapsARotatedToken();
     void saltsAComputerAccountByItsHostName();
+    void keyVersionAdvancesOnEveryKeyWrite();
     void pacIsSignedAndVerifiable();
     void pacResignsAcrossSignatureSizes();
 #ifdef MONARCHY_WITH_KRB5
@@ -1834,6 +1835,46 @@ void KerberosTest::aesStringToKeyVectors()
                      .toHex(),
                  QByteArray(vector.aes256));
     }
+}
+
+void KerberosTest::keyVersionAdvancesOnEveryKeyWrite()
+{
+    // Measured on Samba 4.24.7: each password write takes an account from 1 to
+    // 2 and then to 3, even when the password written is the same one. The key
+    // version is what a keytab client uses to tell a new key from the old, and
+    // the schema there marks it constructed and not replicated, so every DC
+    // keeps its own counter.
+    DirectoryObject user;
+    Krb5::storePasswordKeys(user, QStringLiteral("Probe123!"), QStringLiteral("SB.TEST"),
+                            QStringLiteral("probe"));
+    QCOMPARE(user.attributes.value(QStringLiteral("msDS-KeyVersionNumber")), QStringLiteral("1"));
+    Krb5::storePasswordKeys(user, QStringLiteral("Probe123!"), QStringLiteral("SB.TEST"),
+                            QStringLiteral("probe"));
+    QCOMPARE(user.attributes.value(QStringLiteral("msDS-KeyVersionNumber")), QStringLiteral("2"));
+
+    // A version the store already holds is where the count continues from, and
+    // the name is spelled once afterwards: a second spelling of the same
+    // attribute is folded into the one that is there rather than left beside it
+    // with the old count.
+    user.attributes.insert(QStringLiteral("msds-keyversionnumber"), QStringLiteral("7"));
+    Krb5::storePasswordKeys(user, QStringLiteral("Probe123!"), QStringLiteral("SB.TEST"),
+                            QStringLiteral("probe"));
+    QCOMPARE(user.attributes.value(QStringLiteral("msDS-KeyVersionNumber")), QStringLiteral("8"));
+    int spellings = 0;
+    for (auto it = user.attributes.constBegin(); it != user.attributes.constEnd(); ++it) {
+        if (it.key().compare(QLatin1String("msDS-KeyVersionNumber"), Qt::CaseInsensitive) == 0)
+            ++spellings;
+    }
+    QCOMPARE(spellings, 1);
+
+    // A trust's key material rolls the same way.
+    DirectoryObject trust;
+    Krb5::storeTrustKeys(trust, QStringLiteral("Tru5t!pass"), QStringLiteral("CORP.EXAMPLE.COM"),
+                         QStringLiteral("PEER.EXAMPLE.COM"));
+    QCOMPARE(trust.attributes.value(QStringLiteral("msDS-KeyVersionNumber")), QStringLiteral("1"));
+    Krb5::storeTrustKeys(trust, QStringLiteral("Tru5t!pass"), QStringLiteral("CORP.EXAMPLE.COM"),
+                         QStringLiteral("PEER.EXAMPLE.COM"));
+    QCOMPARE(trust.attributes.value(QStringLiteral("msDS-KeyVersionNumber")), QStringLiteral("2"));
 }
 
 void KerberosTest::pacIsSignedAndVerifiable()

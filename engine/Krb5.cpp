@@ -497,6 +497,30 @@ bool findTrustPrincipal(const QList<DirectoryObject> &objects, const QString &pe
     return false;
 }
 
+void bumpKeyVersion(DirectoryObject &object)
+{
+    // The spelling of an attribute name follows whoever wrote it — a client's
+    // `DnsHostName`, the provisioner's `dNSHostName` — so the bump reads the
+    // name that is there rather than adding a second key beside it, and it takes
+    // the highest count it finds if a store somehow holds two spellings.
+    QString existing;
+    uint current = 0;
+    QStringList duplicates;
+    for (auto it = object.attributes.constBegin(); it != object.attributes.constEnd(); ++it) {
+        if (it.key().compare(QLatin1String("msDS-KeyVersionNumber"), Qt::CaseInsensitive) != 0)
+            continue;
+        if (existing.isEmpty())
+            existing = it.key();
+        else
+            duplicates.append(it.key());
+        current = qMax(current, it.value().toUInt());
+    }
+    for (const QString &duplicate : duplicates)
+        object.attributes.remove(duplicate);
+    object.attributes.insert(existing.isEmpty() ? QStringLiteral("msDS-KeyVersionNumber") : existing,
+                             QString::number(current + 1));
+}
+
 void storePasswordKeys(DirectoryObject &object, const QString &password,
                        const QString &realm, const QString &accountName)
 {
@@ -522,6 +546,7 @@ void storePasswordKeys(DirectoryObject &object, const QString &password,
     object.attributes.insert(QStringLiteral("kerberosSalt"), salt);
     object.attributes.insert(QStringLiteral("aes128Key"), QString::fromLatin1(aes128.toHex()));
     object.attributes.insert(QStringLiteral("aes256Key"), QString::fromLatin1(aes256.toHex()));
+    bumpKeyVersion(object);
 }
 
 void storeTrustKeys(DirectoryObject &object, const QString &password,
@@ -544,6 +569,7 @@ void storeTrustKeys(DirectoryObject &object, const QString &password,
     object.attributes.insert(QStringLiteral("aes256Key"), QString::fromLatin1(aes256.toHex()));
     object.attributes.insert(QStringLiteral("ntHash"),
                              QString::fromLatin1(Ntlm::ntowfV1(password).toHex()));
+    bumpKeyVersion(object);
 }
 
 void storeRandomKeys(DirectoryObject &object)

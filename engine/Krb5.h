@@ -93,9 +93,18 @@ QStringList servicePrincipalNames(const DirectoryObject &object);
 bool findTrustPrincipal(const QList<DirectoryObject> &objects, const QString &peerRealm,
                         const QString &realm, Principal *out);
 
+// Advances msDS-KeyVersionNumber by one, the way a DC does on every write that
+// replaces an account's key material: measured on Samba 4.24.7, two password
+// writes take an account from 1 to 2 and then to 3, even when the password is
+// unchanged. The attribute is marked constructed and not replicated in the
+// schema there (systemFlags 0x14), so it is each DC's own counter and never
+// arrives in a pull — a value the store lacks reads as the first version.
+void bumpKeyVersion(DirectoryObject &object);
+
 // Stores the AES long-term keys derived from a password the same way AD does
-// (PBKDF2 with the principal salt), alongside the NT hash. The values are
-// private attributes and are never returned by a search.
+// (PBKDF2 with the principal salt), alongside the NT hash, and advances the key
+// version. The values are private attributes and are never returned by a
+// search.
 void storePasswordKeys(DirectoryObject &object, const QString &password,
                        const QString &realm, const QString &accountName);
 
