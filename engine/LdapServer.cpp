@@ -8,6 +8,7 @@
 #include "Gss.h"
 #include "ObjectGuid.h"
 #include "Kdc.h"
+#include "Krb5.h"
 #include "LogonHours.h"
 #include "PasswordAge.h"
 #include "PasswordSettings.h"
@@ -1603,6 +1604,41 @@ bool LdapServer::removeObject(const QString &dn) {
     return false;
 }
 
+namespace {
+
+// The attributes that hold an account's keys, in the spellings this engine and
+// a partner write. A pull that carries one of these with a different value is
+// a key change on the source, and the count that names it has to move here too.
+const char *const kKeyMaterialAttributes[] = {"aes256Key", "aes128Key", "kerberosSalt",
+                                              "ntHash", "unicodePwd", "supplementalCredentials",
+                                              "ntPwdHistory"};
+
+QString keyMaterialValue(const DirectoryObject &object, const char *name)
+{
+    for (auto it = object.attributes.constBegin(); it != object.attributes.constEnd(); ++it) {
+        if (it.key().compare(QLatin1String(name), Qt::CaseInsensitive) == 0)
+            return it.value();
+    }
+    return QString();
+}
+
+// True when `change` carries key material this store does not already hold.
+// Attributes a cycle does not include are absent rather than empty, so only a
+// non-empty value that differs counts.
+bool carriesNewKeyMaterial(const DirectoryObject &change, const DirectoryObject *existing)
+{
+    for (const char *name : kKeyMaterialAttributes) {
+        const QString incoming = keyMaterialValue(change, name);
+        if (incoming.isEmpty())
+            continue;
+        if (!existing || keyMaterialValue(*existing, name) != incoming)
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
 int LdapServer::applyReplication(const QList<DirectoryObject> &incoming)
 {
     int applied = 0;
@@ -1703,6 +1739,9 @@ int LdapServer::applyReplication(const QList<DirectoryObject> &incoming)
         if (liveIndex >= 0) {
             DirectoryObject &target = m_objects[liveIndex];
             const QString localDn = target.id;
+            // Read against the copy that is still here: after the overlay below
+            // the old value is gone and every cycle would look like a change.
+            const bool keysChanged = carriesNewKeyMaterial(change, &target);
             // A cycle carries the replicated attribute set: object class, name,
             // membership, SID and GUID. Credentials are not part of it — every
             // DC holds its own copy of the password hashes — and neither is the
@@ -1713,6 +1752,13 @@ int LdapServer::applyReplication(const QList<DirectoryObject> &incoming)
             // never sends.
             for (auto it = change.attributes.constBegin(); it != change.attributes.constEnd();
                  ++it) {
+                // A key version is each DC's own count of how many times it has
+                // seen the keys change, so the partner's number is not applied:
+                // two DCs that each changed the password once both answer 2, and
+                // taking theirs would relabel this DC's key set with theirs.
+                if (it.key().compare(QLatin1String("msDS-KeyVersionNumber"),
+                                     Qt::CaseInsensitive) == 0)
+                    continue;
                 target.attributes.insert(it.key(), it.value());
             }
             target.type = change.type;
@@ -1727,6 +1773,12 @@ int LdapServer::applyReplication(const QList<DirectoryObject> &incoming)
                 target.members = change.members;
             target.id = localDn; // the local DN names the object here
             target.attributes.insert(QStringLiteral("distinguishedName"), localDn);
+            // The keys are replicated and the count is not, so a pull that moved
+            // them has to move it here too: a store that kept the old number on
+            // new keys answered two different key sets as one version, and a
+            // client asking for the older key was handed the newer one.
+            if (keysChanged)
+                Krb5::bumpKeyVersion(target);
             target.attributes.insert(QStringLiteral("uSNChanged"),
                                      QString::number(nextUsn()));
             ++applied;
@@ -1734,6 +1786,12 @@ int LdapServer::applyReplication(const QList<DirectoryObject> &incoming)
             DirectoryObject created = change;
             created.attributes.insert(QStringLiteral("uSNChanged"),
                                       QString::number(nextUsn()));
+            // An object that arrives already keyed gets the first version, the
+            // same one a locally keyed account starts at.
+            if (keyMaterialValue(created, "msDS-KeyVersionNumber").isEmpty()
+                && carriesNewKeyMaterial(created, nullptr))
+                created.attributes.insert(QStringLiteral("msDS-KeyVersionNumber"),
+                                          QStringLiteral("1"));
             m_objects.append(created);
             ++applied;
         }

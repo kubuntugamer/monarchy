@@ -180,6 +180,59 @@ private slots:
                  QStringLiteral("temporary"));
     }
 
+    // The keys replicate and the count does not: msDS-KeyVersionNumber is each
+    // DC's own tally, and it advances when the keys it names change — including
+    // when the change arrives by pull rather than by a local password write.
+    // Before this, a pulled key set kept the count the object had, so two
+    // different keys both answered as version 1 and a client asking for the
+    // older one was handed the newer under the wrong label.
+    void aPulledKeyChangeAdvancesTheVersion()
+    {
+        const QString guid = QStringLiteral("{88888888-8888-8888-8888-888888888888}");
+        LdapServer source;
+        source.addObject(domainObject());
+        DirectoryObject keyed = account(QStringLiteral("alice"), guid);
+        keyed.attributes.insert(QStringLiteral("aes256Key"), QStringLiteral("c0ffee"));
+        keyed.attributes.insert(QStringLiteral("msDS-KeyVersionNumber"), QStringLiteral("1"));
+        source.addObject(keyed);
+
+        DirectoryObject local = account(QStringLiteral("alice"), guid);
+        local.attributes.insert(QStringLiteral("aes256Key"), QStringLiteral("0ldk3y"));
+        local.attributes.insert(QStringLiteral("msDS-KeyVersionNumber"), QStringLiteral("1"));
+
+        LdapServer target;
+        target.addObject(domainObject());
+        target.addObject(local);
+
+        QVERIFY(target.applyReplication(cycleFrom(source)) >= 1);
+        std::optional<DirectoryObject> alice = liveObject(target, QStringLiteral("alice"));
+        QVERIFY(alice.has_value());
+        QCOMPARE(alice->attributes.value(QStringLiteral("aes256Key")), QStringLiteral("c0ffee"));
+        QCOMPARE(alice->attributes.value(QStringLiteral("msDS-KeyVersionNumber")),
+                 QStringLiteral("2"));
+
+        // The same cycle again is not a key change, and the partner's own tally
+        // is not adopted either — this DC's count stays its own.
+        QVERIFY(target.applyReplication(cycleFrom(source)) >= 1);
+        alice = liveObject(target, QStringLiteral("alice"));
+        QCOMPARE(alice->attributes.value(QStringLiteral("msDS-KeyVersionNumber")),
+                 QStringLiteral("2"));
+
+        // An object that arrives already keyed starts at the first version, the
+        // one a locally keyed account starts at; one that arrives without keys
+        // is not given a count it has no keys for.
+        DirectoryObject bob = account(QStringLiteral("bob"),
+                                      QStringLiteral("{99999999-9999-9999-9999-999999999999}"));
+        bob.attributes.insert(QStringLiteral("aes128Key"), QStringLiteral("beef"));
+        source.addObject(bob);
+        QVERIFY(target.applyReplication(cycleFrom(source)) >= 1);
+        QCOMPARE(liveObject(target, QStringLiteral("bob"))
+                     ->attributes.value(QStringLiteral("msDS-KeyVersionNumber")),
+                 QStringLiteral("1"));
+        QVERIFY(!liveObject(target, QStringLiteral("alice"))
+                     ->attributes.contains(QStringLiteral("aes128Key")));
+    }
+
     void deletesAnObjectAndKeepsTheTombstone()
     {
         LdapServer source;
