@@ -13,6 +13,7 @@
 #include <QUuid>
 
 #include "Asn1.h"
+#include "CredentialBlob.h"
 #include "Drs.h"
 #include "Ndr.h"
 
@@ -61,6 +62,10 @@ constexpr quint32 kAttidObjectSid = 0x00090092u;
 constexpr quint32 kAttidSamAccountName = 0x000900DDu;
 constexpr quint32 kAttidUserPrincipalName = 0x00090290u;
 constexpr quint32 kAttidWhenChanged = 0x00020003u;
+// The password's two halves: unicodePwd carries the NT one-way function and
+// supplementalCredentials the Kerberos keys (MS-DRSR 5.16.4, MS-SAMR 2.2.10.1).
+constexpr quint32 kAttidUnicodePwd = 0x0009005Au;
+constexpr quint32 kAttidSupplementalCredentials = 0x0009007Du;
 
 quint32 negotiationFlags()
 {
@@ -109,6 +114,19 @@ quint32 readLe32(const QByteArray &data, int pos)
 quint64 readLe64(const QByteArray &data, int pos)
 {
     return quint64(readLe32(data, pos)) | (quint64(readLe32(data, pos + 4)) << 32);
+}
+
+// The RID an objectSid ends with: the revision and the identifier authority
+// come first, then the sub-authorities, of which the last one is what the
+// password material is obfuscated under.
+quint32 ridFromSid(const QByteArray &sid)
+{
+    if (sid.size() < 8)
+        return 0;
+    const int count = quint8(sid.at(1));
+    if (count == 0 || 8 + 4 * count != sid.size())
+        return 0;
+    return readLe32(sid, sid.size() - 4);
 }
 
 void padTo4(QByteArray &out)
@@ -748,9 +766,15 @@ QString displayTypeFromClass(const QString &objectClass)
     return capitalized;
 }
 
-DirectoryObject toDirectoryObject(const ChainEntry &entry, QSet<quint32> *unnamed)
+DirectoryObject toDirectoryObject(const ChainEntry &entry, QSet<quint32> *unnamed,
+                                  const QByteArray &sessionKey)
 {
     DirectoryObject object;
+    quint32 rid = 0;
+    for (auto it = entry.values.constBegin(); it != entry.values.constEnd(); ++it) {
+        if (it.key() == kAttidObjectSid && !it.value().isEmpty())
+            rid = ridFromSid(it.value().first());
+    }
     object.id = entry.dn;
     // The sender's own objectGUID travels in the entry's DSNAME, and this
     // client used to skip it: every pulled object was re-identified from its
@@ -810,13 +834,55 @@ DirectoryObject toDirectoryObject(const ChainEntry &entry, QSet<quint32> *unname
             }
             continue;
         }
+        // The password arrives as its material, and this store keys accounts
+        // from exactly that material: its own attribute names carry the NT hash
+        // and the Kerberos keys, and its KDC reads them from there. Dropping the
+        // two attributes left every pulled account keyed by whatever this DC had
+        // invented — its own krbtgt included, so a ticket or a PAC the partner's
+        // KDC sealed could not be opened or checked here at all.
+        if (attid == kAttidUnicodePwd) {
+            const QByteArray ntHash =
+                CredentialBlob::unicodePwdNtHash(it.value().value(0), sessionKey, rid);
+            if (!ntHash.isEmpty())
+                object.attributes.insert(QStringLiteral("ntHash"),
+                                         QString::fromLatin1(ntHash.toHex()));
+            else if (unnamed)
+                unnamed->insert(attid);
+            continue;
+        }
+        if (attid == kAttidSupplementalCredentials) {
+            const QByteArray raw = it.value().value(0);
+            const QByteArray plain =
+                sessionKey.isEmpty() ? raw : CredentialBlob::decryptSecretAttribute(raw, sessionKey);
+            CredentialBlob::Keys keys;
+            QString detail;
+            if (!plain.isEmpty()
+                && CredentialBlob::supplementalCredentials(plain, &keys, &detail)) {
+                if (!keys.ntHash.isEmpty())
+                    object.attributes.insert(QStringLiteral("ntHash"),
+                                             QString::fromLatin1(keys.ntHash.toHex()));
+                if (!keys.aes128.isEmpty())
+                    object.attributes.insert(QStringLiteral("aes128Key"),
+                                             QString::fromLatin1(keys.aes128.toHex()));
+                if (!keys.aes256.isEmpty())
+                    object.attributes.insert(QStringLiteral("aes256Key"),
+                                             QString::fromLatin1(keys.aes256.toHex()));
+                if (!keys.salt.isEmpty())
+                    object.attributes.insert(QStringLiteral("kerberosSalt"), keys.salt);
+            } else if (unnamed) {
+                // The blob did not yield keys. It is not an ATTID this store
+                // does not name, so it is reported on the same channel a pull
+                // uses for the rest of what it could not use, and the account
+                // keeps the key it already had.
+                unnamed->insert(attid);
+            }
+            continue;
+        }
         const QString attribute = attributeName(attid);
-        // Password material is replication's own business and this store cannot
-        // use or re-derive it: a pulled account keeps the password it already
-        // had. Everything else the schema names is kept.
+        // The rest of the password material is history this store does not roll
+        // back to: a password change here replaces the hash and the keys, so a
+        // replicated old hash would only re-admit a password that was replaced.
         static const QSet<QString> kSecrets = {
-            QStringLiteral("unicodepwd"),
-            QStringLiteral("supplementalcredentials"),
             QStringLiteral("ntpwdhistory"),
             QStringLiteral("dbcspwd"),
         };
@@ -1402,7 +1468,8 @@ bool parseAddEntryReply(const QByteArray &stub, quint32 *werr, QList<QUuid> *obj
 
 bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *objects,
                             quint64 *usnHigh, bool *moreData, quint32 *werr,
-                            QSet<quint32> *unnamedAttids, QList<DrsWire::LinkValue> *links)
+                            QSet<quint32> *unnamedAttids, QList<DrsWire::LinkValue> *links,
+                            const QByteArray &sessionKey)
 {
     if (!objects || !usnHigh || !moreData || !werr)
         return false;
@@ -1544,7 +1611,7 @@ bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *obje
         for (const ChainEntry &entry : entries) {
             if (entry.dn.isEmpty())
                 continue;
-            objects->append(toDirectoryObject(entry, unnamedAttids));
+            objects->append(toDirectoryObject(entry, unnamedAttids, sessionKey));
         }
         if (objects->size() != int(objectCount))
             return false;
@@ -2061,8 +2128,12 @@ bool DrsClient::getNCChanges(const QString &ncDn, quint64 fromUsn,
                       error))
         return false;
     quint32 werr = 0;
+    // The reply's secret attributes are sealed with the RPC session key, which
+    // is the one NTLMSSP exported, not the base key the signatures come from.
+    const QByteArray sessionKey =
+        Ntlm::exportedSessionKey(m_keys.sessionBaseKey, negotiationFlags());
     if (!DrsWire::parseGetNCChangesReply(reply, objects, usnHigh, moreData, &werr,
-                                         unnamedAttids, links)) {
+                                         unnamedAttids, links, sessionKey)) {
         if (error)
             *error = QStringLiteral("GetNCChanges reply could not be parsed");
         return false;

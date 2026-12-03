@@ -77,14 +77,20 @@ struct LinkValue {
 // cursor the reply advances (the USN to ask from next time) and whether the
 // server still holds changes this cycle did not fit.
 // `unnamedAttids`, when given, receives every ATTID the reply carried that this
-// client has no name for: those values are dropped, and a pull that drops them
-// silently leaves a partner's accounts without the attributes this side never
-// learned to name.
+// client could not turn into a stored attribute: an id the schema has no name
+// for, or password material whose blob did not decode. Those values are
+// dropped, and a pull that drops them silently leaves a partner's accounts
+// without the attributes this side never learned to read.
 // `links`, when given, receives the reply's linked values.
+// `sessionKey`, when given, is the RPC session key the reply travelled under. A
+// stock DC individually encrypts its secret attributes on top of the transport
+// (MS-DRSR 4.1.10.5.11), and that key is what opens them; without it those
+// values are reported in `unnamedAttids` rather than stored wrong.
 bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *objects,
                             quint64 *usnHigh, bool *moreData, quint32 *werr,
                             QSet<quint32> *unnamedAttids = nullptr,
-                            QList<LinkValue> *links = nullptr);
+                            QList<LinkValue> *links = nullptr,
+                            const QByteArray &sessionKey = QByteArray());
 
 // DRS_ADD_REF | DRS_DEL_REF | DRS_WRIT_REP: what a join puts in
 // DsReplicaUpdateRefs, and what makes the reference the source keeps an active

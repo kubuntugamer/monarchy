@@ -99,6 +99,8 @@ add_library(monarchy-ui-core STATIC
     ../engine/Smb3Crypto.cpp
     ../engine/MachineJoin.h
     ../engine/MachineJoin.cpp
+    ../engine/CredentialBlob.h
+    ../engine/CredentialBlob.cpp
     ../engine/Drs.h
     ../engine/Drs.cpp
     ../engine/DrsClient.h
@@ -584,6 +586,21 @@ if(BUILD_TESTING)
         monarchy-ui-core
         Qt6::Test
         Qt6::Core
+    )
+
+    add_executable(monarchy-credentialblob-tests
+        tests/test_credentialblob.cpp
+    )
+
+    target_link_libraries(monarchy-credentialblob-tests PRIVATE
+        monarchy-ui-core
+        Qt6::Test
+        Qt6::Core
+    )
+
+    add_test(NAME monarchy-credentialblob-tests COMMAND monarchy-credentialblob-tests)
+    set_tests_properties(monarchy-credentialblob-tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
     )
 
     add_test(NAME monarchy-machinejoin-tests COMMAND monarchy-machinejoin-tests)

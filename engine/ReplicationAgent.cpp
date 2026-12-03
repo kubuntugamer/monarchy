@@ -382,7 +382,7 @@ int ReplicationAgent::pullOnce(QString *error)
                           .arg(m_ncs.size());
     if (unnamed != m_unnamedReported) {
         m_unnamedReported = unnamed;
-        summary.append(QStringLiteral("; left %1 ATTID(s) unnamed").arg(unnamed.size()));
+        summary.append(QStringLiteral("; left %1 ATTID(s) unused").arg(unnamed.size()));
         QList<quint32> sorted = unnamed.values();
         std::sort(sorted.begin(), sorted.end());
         QStringList named;
