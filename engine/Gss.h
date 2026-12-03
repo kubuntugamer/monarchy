@@ -20,6 +20,10 @@ namespace Gss {
 // The Kerberos V5 mechanism OID, 1.2.840.113554.1.2.2, as DER content octets.
 extern const QByteArray kKrb5MechOid;
 
+// Microsoft's spelling of it, 1.2.840.48018.1.2.2, which a Windows or Samba
+// SPNEGO offer lists first.
+extern const QByteArray kMsKrb5MechOid;
+
 // The two octets every per-message token starts with: RFC 4121's CFX wrap and
 // MIC identifiers, and RFC 1964's wrap identifier.
 extern const QByteArray kCfxWrapTokenId;

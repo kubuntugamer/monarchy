@@ -11,11 +11,20 @@
 
 #include <QtTest>
 
+#include "Asn1.h"
 #include "Drs.h"
+#include "Gss.h"
+#include "Krb5.h"
 #include "LdapServer.h"
 #include "Ndr.h"
 
 namespace {
+
+void appendLe16(QByteArray &out, quint16 value)
+{
+    out.append(char(value & 0xff));
+    out.append(char((value >> 8) & 0xff));
+}
 
 void appendLe32(QByteArray &out, quint32 value)
 {
@@ -623,6 +632,182 @@ private slots:
                 explicitValues = attribute.second;
         }
         QCOMPARE(explicitValues.size(), 2);
+    }
+
+    // What a Kerberos DRSUAPI bind looks like from the client's side, measured
+    // with Samba's own DRSUAPI client (`samba-tool drs replicate --local`
+    // against this endpoint). It binds SPNEGO, is answered in the DCE style,
+    // sends a closing AP-REP, and then — because it offered Microsoft's
+    // mechanism ahead of the IETF one — signs the mechanisms it offered and
+    // expects the acceptor to sign them back. Each of those three legs was a
+    // distinct failure before: `accept-incomplete` made the client restart the
+    // mechanism with a fresh context (NT_STATUS_LOGON_FAILURE), a GSS-framed
+    // mechToken was a decode error in a DCE-style initiator, and an unanswered
+    // mechListMIC ended the bind with NT_STATUS_RPC_PROTOCOL_ERROR.
+    void aKerberosBindCompletesTheDceExchange()
+    {
+        DrsServer server;
+        server.setConfig(config());
+        server.setObjectProvider([this]() { return fixture(); });
+
+        const int etype = Krb5::kAes256;
+        const QByteArray contextKey = Krb5::randomKey(etype);
+        const quint32 acceptorSeq = 0x5a5a1234u;
+        const QByteArray apRep = QByteArrayLiteral("\x6f\x0ban AP-REP!!");
+        const QByteArray apReq = QByteArrayLiteral("\x6e\x03APR");
+        server.setKerberosAcceptor(
+            [&](const QByteArray &token, Rpc::KerberosContext *context, QString *) {
+                if (token != apReq)
+                    return false;
+                context->user = QStringLiteral("MNDC9$");
+                context->key = contextKey;
+                context->etype = etype;
+                context->recvSeq = 7; // where the initiator's tokens start
+                context->sendSeq = acceptorSeq;
+                context->replyToken = apRep;
+                return true;
+            },
+            [](const QByteArray &token, const Rpc::KerberosContext &, QString *) {
+                return token.left(1) == QByteArray(1, '\x6f');
+            });
+
+        // The offer: both Kerberos spellings, Microsoft's first, around one
+        // AP-REQ.
+        const QByteArray mechTypes =
+            Asn1::sequence(Asn1::objectIdentifier(QStringLiteral("1.2.840.48018.1.2.2"))
+                           + Asn1::objectIdentifier(QStringLiteral("1.2.840.113554.1.2.2")));
+        QByteArray offerFields;
+        offerFields.append(Asn1::tlv(0xA0, mechTypes));
+        offerFields.append(Asn1::tlv(0xA2, Asn1::octets(0x04, apReq)));
+        const QByteArray offer =
+            Asn1::tlv(0x60, Asn1::objectIdentifier(QStringLiteral("1.2.840.113554.1.2.2"))
+                                + Asn1::tlv(0xA0, Asn1::sequence(offerFields)));
+
+        const auto contextPdu = [](quint8 type, const QByteArray &token) {
+            QByteArray body;
+            appendLe16(body, 4280);
+            appendLe16(body, 4280);
+            appendLe32(body, 1);                     // assoc_group
+            body.append(char(0));                    // sec_addr_len
+            body.append(QByteArray(3, '\0'));
+            body.append(char(1));                    // one presentation context
+            body.append(QByteArray(3, '\0'));
+            appendLe16(body, 0);                     // context id
+            body.append(char(1));                    // one transfer syntax
+            body.append(char(0));
+            body.append(Drs::interface().uuid);
+            appendLe16(body, Drs::interface().major);
+            appendLe16(body, Drs::interface().minor);
+            body.append(Rpc::kNdrSyntaxUuid);
+            appendLe16(body, 2);
+            appendLe16(body, 0);
+            while (body.size() % 4 != 0)
+                body.append(char(0));
+
+            QByteArray pdu;
+            pdu.append(char(5));
+            pdu.append(char(0));
+            pdu.append(char(type));
+            pdu.append(char(3));
+            appendLe32(pdu, 0x00000010u);
+            appendLe16(pdu, quint16(16 + body.size() + 8 + token.size()));
+            appendLe16(pdu, quint16(token.size()));
+            appendLe32(pdu, 1); // call id
+            pdu.append(body);
+            pdu.append(char(9)); // SPNEGO
+            pdu.append(char(6)); // packet privacy, as `seal` asks
+            pdu.append(char(0));
+            pdu.append(char(0));
+            appendLe32(pdu, 0);
+            pdu.append(token);
+            return pdu;
+        };
+
+        // Reads the NegTokenResp an answer's verifier carries.
+        const auto answerFields = [](const QByteArray &reply, QByteArray *negState,
+                                     QByteArray *mech, QByteArray *token,
+                                     QByteArray *mic) {
+            *negState = QByteArray();
+            *mech = QByteArray();
+            *token = QByteArray();
+            *mic = QByteArray();
+            const quint16 authLength = quint16(quint8(reply.at(10)) | (quint8(reply.at(11)) << 8));
+            if (authLength == 0)
+                return false;
+            const QByteArray response = reply.right(authLength);
+            Asn1::Element outer;
+            if (!Asn1::parse(response, &outer) || outer.tag != 0xA1)
+                return false;
+            Asn1::Element sequence;
+            if (!Asn1::parse(outer.value, &sequence) || sequence.tag != 0x30)
+                return false;
+            for (const Asn1::Element &field : sequence.children) {
+                Asn1::Element inner;
+                if (field.tag == 0xA0 && Asn1::parse(field.value, &inner))
+                    *negState = inner.value;
+                else if (field.tag == 0xA1 && Asn1::parse(field.value, &inner))
+                    *mech = inner.value;
+                else if (field.tag == 0xA2 && Asn1::parse(field.value, &inner))
+                    *token = inner.value;
+                else if (field.tag == 0xA3 && Asn1::parse(field.value, &inner))
+                    *mic = inner.value;
+            }
+            return true;
+        };
+
+        std::unique_ptr<RpcServer::Channel> pipe(server.rpc()->newChannel());
+
+        // The bind: complete, the mechanism the client listed first, and the
+        // AP-REP the DCE-style initiator reads — not a GSS-framed one.
+        const QByteArray ack = pipe->feed(contextPdu(11, offer));
+        QCOMPARE(quint8(ack.at(2)), quint8(12));
+        QByteArray negState;
+        QByteArray mech;
+        QByteArray mechToken;
+        QByteArray mic;
+        QVERIFY(answerFields(ack, &negState, &mech, &mechToken, &mic));
+        QCOMPARE(negState, QByteArray(1, '\0'));
+        QCOMPARE(mech, Gss::kMsKrb5MechOid);
+        QCOMPARE(mechToken, apRep);
+        QVERIFY(mic.isEmpty());
+
+        // The closing AP-REP, and the answer that ends the context.
+        const QByteArray done = pipe->feed(contextPdu(14, QByteArrayLiteral("\x6f\x02ok")));
+        QCOMPARE(quint8(done.at(2)), quint8(15));
+        QVERIFY(answerFields(done, &negState, &mech, &mechToken, &mic));
+        QCOMPARE(negState, QByteArray(1, '\0'));
+        QVERIFY(mechToken.isEmpty());
+
+        // The mechListMIC the client signs over the mechanisms it offered, and
+        // the acceptor's answer: the same bytes, the acceptor's key usage, and
+        // the sequence number the AP-REP published.
+        const QByteArray clientMic = Gss::cfxMic(mechTypes, 7, etype, contextKey, false);
+        QVERIFY(!clientMic.isEmpty());
+        QByteArray micFields;
+        micFields.append(Asn1::tlv(0xA3, Asn1::octets(0x04, clientMic)));
+        const QByteArray signedReply = pipe->feed(
+            contextPdu(14, Asn1::tlv(0xA1, Asn1::sequence(micFields))));
+        QCOMPARE(quint8(signedReply.at(2)), quint8(15));
+        QVERIFY(answerFields(signedReply, &negState, &mech, &mechToken, &mic));
+        QCOMPARE(negState, QByteArray(1, '\0'));
+        QVERIFY(!mic.isEmpty());
+        quint64 micSeq = 0;
+        QVERIFY2(Gss::checkCfxMic(mic, mechTypes, etype, contextKey, true, &micSeq),
+                 "the acceptor signs the mechanisms back under its own key usage");
+        QCOMPARE(micSeq, quint64(acceptorSeq));
+
+        // A MIC over other bytes is refused, not echoed.
+        const QByteArray forged = Gss::cfxMic(QByteArrayLiteral("other mechanisms"), 7, etype,
+                                              contextKey, false);
+        QByteArray forgedFields;
+        forgedFields.append(Asn1::tlv(0xA3, Asn1::octets(0x04, forged)));
+        std::unique_ptr<RpcServer::Channel> second(server.rpc()->newChannel());
+        QCOMPARE(quint8(second->feed(contextPdu(11, offer)).at(2)), quint8(12));
+        second->feed(contextPdu(14, QByteArrayLiteral("\x6f\x02ok")));
+        const QByteArray refused = second->feed(
+            contextPdu(14, Asn1::tlv(0xA1, Asn1::sequence(forgedFields))));
+        QCOMPARE(quint8(refused.at(2)), quint8(15));
+        QCOMPARE(quint16(quint8(refused.at(10)) | (quint8(refused.at(11)) << 8)), quint16(0));
     }
 
     void replicaSyncAndUpdateRefsAnswerAtTheirSpecOpmums()

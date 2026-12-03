@@ -111,6 +111,70 @@ bool isKerberosMessage(const QByteArray &token, quint8 tag)
     return !current.isEmpty() && quint8(current.at(0)) == tag;
 }
 
+// The Kerberos mechanism a SPNEGO offer lists first, in its dotted form. RFC
+// 4178 has the acceptor choose, and a client that offered Microsoft's
+// 1.2.840.48018.1.2.2 ahead of the IETF OID treats a different answer as a
+// downgrade: Samba's spnego then requires a mechListMIC in both directions,
+// which is a second negotiation this server has no reason to enter when the
+// mechanism the client asked for first is the one that was going to be used.
+QString firstKerberosMechanism(const QByteArray &token)
+{
+    Asn1::Element outer;
+    if (!Asn1::parse(token, &outer) || outer.tag != 0x60)
+        return {};
+    for (const Asn1::Element &wrapper : outer.children) {
+        if (wrapper.tag != 0xA0) // negTokenInit [0]
+            continue;
+        Asn1::Element init;
+        if (!Asn1::parse(wrapper.value, &init) || init.tag != 0x30)
+            continue;
+        const Asn1::Element *mechTypes = Asn1::child(init, 0xA0);
+        if (!mechTypes)
+            continue;
+        Asn1::Element list;
+        if (!Asn1::parse(mechTypes->value, &list) || list.tag != 0x30)
+            continue;
+        for (const Asn1::Element &oid : list.children) {
+            if (oid.tag != 0x06)
+                continue;
+            if (oid.value == Gss::kMsKrb5MechOid)
+                return QStringLiteral("1.2.840.48018.1.2.2");
+            if (oid.value == Gss::kKrb5MechOid)
+                return QStringLiteral("1.2.840.113554.1.2.2");
+            return {}; // another mechanism is preferred: keep the IETF answer
+        }
+    }
+    return {};
+}
+
+// The mechTypes of a SPNEGO NegTokenInit in the two byte forms implementations
+// sign: the DER MechTypeList itself (the sequence a client keeps from its own
+// offer) and the [0] field that wraps it. RFC 4178 names "the DER encoding of
+// the mechTypes list" without settling which of the two, and the two differ only
+// in that wrapper, so both are offered to the verifier.
+void spnegoMechanisms(const QByteArray &token, QByteArray *list, QByteArray *field)
+{
+    Asn1::Element outer;
+    if (!Asn1::parse(token, &outer) || outer.tag != 0x60)
+        return;
+    for (const Asn1::Element &wrapper : outer.children) {
+        if (wrapper.tag != 0xA0) // negTokenInit [0]
+            continue;
+        Asn1::Element init;
+        if (!Asn1::parse(wrapper.value, &init) || init.tag != 0x30)
+            continue;
+        const Asn1::Element *mechTypes = Asn1::child(init, 0xA0);
+        if (!mechTypes)
+            continue;
+        Asn1::Element sequence;
+        if (!Asn1::parse(mechTypes->value, &sequence) || sequence.tag != 0x30)
+            continue;
+        *list = Asn1::tlv(0x30, sequence.value);
+        *field = Asn1::tlv(0xA0, sequence.value);
+        return;
+    }
+}
+
 void padTo4(QByteArray &out)
 {
     while (out.size() % 4 != 0)
@@ -836,8 +900,12 @@ QByteArray RpcServer::handleBind(Client *client, const QByteArray &pdu, bool alt
         const QByteArray closing = inner.isEmpty() ? verifier.token : inner;
         if (isKerberosMessage(closing, 0x6F)
             && finishKerberos(client, closing) && verifier.type == AuthTypeSpnego)
-            authToken = Gss::spnegoResponse(0, QStringLiteral("1.2.840.113554.1.2.2"),
-                                            QByteArray());
+            // supportedMech is optional in a NegTokenResp, and the mechanism was
+            // settled in the bind: repeating it here says nothing new.
+            authToken = Gss::spnegoResponse(0, QString(), QByteArray());
+    } else if (verifier.present && client->security.kerberos
+               && !client->security.spnegoMechTypes.isEmpty()) {
+        authToken = answerMechListMic(client, verifier.token);
     }
 
     const bool spnego = !authToken.isEmpty()
@@ -1013,13 +1081,29 @@ QByteArray RpcServer::acceptKerberosBind(Client *client, const Verifier &verifie
     client->security.user = context.user;
     client->security.gss = context;
     client->security.awaitingFinal = true;
+    if (spnego)
+        spnegoMechanisms(verifier.token, &client->security.spnegoMechTypes,
+                         &client->security.spnegoMechTypesField);
     emit requestReceived(QStringLiteral("%1 authenticated as %2 (Kerberos, level %3)")
                              .arg(m_interface.name, context.user)
                              .arg(verifier.level));
 
     if (!spnego)
         return context.replyToken;
-    return Gss::spnegoResponse(1, QStringLiteral("1.2.840.113554.1.2.2"), context.replyToken);
+    // The mechToken stays a bare AP-REP, and the negState says the context is
+    // complete. A client that binds DRSUAPI asks for DCE style, and MIT's GSS
+    // initiator reads the AP-REP *raw* in that mode — it skips the OID and
+    // token-id frame entirely (`/* Raw AP-REP */` in mutual_auth) — so framing it
+    // is a decode error on the client's side. The negState was the other half:
+    // "accept-incomplete" tells the initiator more tokens are coming, so Samba's
+    // spnego threw away its half-built context and restarted the mechanism, and
+    // the AP-REP it then handed to a brand-new gss context failed with "a
+    // parameter was malformed". Both were measured as NT_STATUS_LOGON_FAILURE on
+    // `samba-tool drs replicate`.
+    QString mech = firstKerberosMechanism(verifier.token);
+    if (mech.isEmpty())
+        mech = QStringLiteral("1.2.840.113554.1.2.2");
+    return Gss::spnegoResponse(0, mech, context.replyToken);
 }
 
 bool RpcServer::finishKerberos(Client *client, const QByteArray &token)
@@ -1043,6 +1127,65 @@ bool RpcServer::finishKerberos(Client *client, const QByteArray &token)
     emit requestReceived(QStringLiteral("%1 Kerberos context established for %2")
                              .arg(m_interface.name, client->security.user));
     return true;
+}
+
+QByteArray RpcServer::answerMechListMic(Client *client, const QByteArray &token)
+{
+    // NegTokenResp { ..., mechListMIC [3] OCTET STRING }. A token without one
+    // (the ordinary completed handshake) is not this leg.
+    Asn1::Element outer;
+    if (!Asn1::parse(token, &outer) || outer.tag != 0xA1)
+        return {};
+    Asn1::Element sequence;
+    if (!Asn1::parse(outer.value, &sequence) || sequence.tag != 0x30)
+        return {};
+    const Asn1::Element *micField = Asn1::child(sequence, 0xA3);
+    if (!micField)
+        return {};
+    Asn1::Element octets;
+    if (!Asn1::parse(micField->value, &octets) || octets.tag != 0x04)
+        return {};
+    const QByteArray mic = octets.value;
+
+    Client::Security &security = client->security;
+    quint64 seq = 0;
+    QByteArray signedData;
+    for (const QByteArray &candidate : {security.spnegoMechTypes,
+                                        security.spnegoMechTypesField}) {
+        if (Gss::checkCfxMic(mic, candidate, security.gss.etype, security.gss.key,
+                             false /* the initiator signed it */, &seq)) {
+            signedData = candidate;
+            break;
+        }
+    }
+    if (signedData.isEmpty()) {
+        security.rejected = true;
+        emit requestReceived(
+            QStringLiteral("%1 refused: the SPNEGO mechListMIC does not verify over "
+                           "the mechanisms the client offered")
+                .arg(m_interface.name));
+        return {};
+    }
+    // The MIC is the last use of its sequence number, so the calls that follow
+    // start one past it — the same rule the per-message tokens obey.
+    if (quint32(seq) >= security.gss.recvSeq)
+        security.gss.recvSeq = quint32(seq) + 1;
+
+    const QByteArray answer =
+        Gss::cfxMic(signedData, security.gss.sendSeq, security.gss.etype,
+                    security.gss.key, true /* the acceptor signs back */);
+    if (answer.isEmpty()) {
+        security.rejected = true;
+        return {};
+    }
+    ++security.gss.sendSeq;
+
+    QByteArray fields;
+    fields.append(Asn1::tlv(0xA0, Asn1::tlv(0x0A, QByteArray(1, '\0')))); // accept-completed
+    fields.append(Asn1::tlv(0xA3, Asn1::octets(0x04, answer)));
+    emit requestReceived(
+        QStringLiteral("%1 SPNEGO mechListMIC verified and answered").arg(m_interface.name));
+    return Asn1::tlv(0xA1, Asn1::sequence(fields));
 }
 
 bool RpcServer::verifyKerberosRequest(Client *client, const Verifier &verifier,

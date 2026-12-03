@@ -253,6 +253,11 @@ private:
             bool kerberos = false;
             Rpc::KerberosContext gss;
             bool awaitingFinal = false;
+            // The mechTypes the client offered, DER as it sent them. A SPNEGO
+            // client that has to prove no downgrade happened signs these, and
+            // the acceptor's answer has to sign the same bytes.
+            QByteArray spnegoMechTypes;
+            QByteArray spnegoMechTypesField;
 
             // Netlogon's own state (auth_type 0x44): the channel the bind
             // named, the key its PDUs are sealed with, and the counter both
@@ -305,6 +310,10 @@ private:
     QByteArray acceptKerberosBind(Client *client, const Verifier &verifier);
     // Verifies an initiator's closing AP-REP (the third leg of a DCE-style bind).
     bool finishKerberos(Client *client, const QByteArray &token);
+    // Verifies the initiator's SPNEGO mechListMIC and answers with the
+    // acceptor's, over the mechTypes it offered. Returns the auth_value for the
+    // alter_context reply, empty when the token carries no MIC.
+    QByteArray answerMechListMic(Client *client, const QByteArray &token);
     // Checks the GSS token a request carries and, at privacy, unseals the stub.
     // The stub still carries the auth padding, which the caller strips.
     bool verifyKerberosRequest(Client *client, const Verifier &verifier, QByteArray *stub);
