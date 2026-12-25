@@ -371,6 +371,9 @@ private:
     // LDAP framing that carries them.
     QByteArray gssWrap(ClientState *st, const QByteArray &data, bool conf);
     bool gssUnwrap(ClientState *st, const QByteArray &token, QByteArray *data);
+    // Turns an established GSSAPI/SPNEGO context into the session's identity
+    // at the given layer. Returns false when the context carried no account.
+    bool adoptGssContext(ClientState *st, int layer);
     // Finishes a Kerberos SASL bind once the layer is known: the identity and
     // PAC become the session's, and the response either carries the wrapped
     // authorization id (RFC 4752) or nothing (GSS-SPNEGO).

@@ -996,6 +996,7 @@ private slots:
     void pacVerifiesWithMitKrb5();
     void kerberosBindOverLdap();
     void spnegoKerberosBind();
+    void spnegoKerberosStartsLayerWithoutExtraBind();
     void wrappedLdapSessionRc4();
     void wrappedLdapSessionAes();
     void pacAuthorizesWrites();
@@ -1224,6 +1225,55 @@ void KerberosTest::spnegoKerberosBind()
         exchange(socket, saslBindRequest(2, QByteArray("\x01\x00\x00\x00", 4), "GSS-SPNEGO"));
     QVERIFY(done.parsed);
     QCOMPARE(done.resultCode, 0);
+}
+
+void KerberosTest::spnegoKerberosStartsLayerWithoutExtraBind()
+{
+    Fixture fixture;
+    QVERIFY(fixture.start());
+
+    QString error;
+    QVERIFY2(kinitUser(QStringLiteral("Administrator@CORP.EXAMPLE.COM"),
+                       QStringLiteral("Str0ng-Pass!"), &error),
+             qPrintable(error));
+
+    GssClient client;
+    QByteArray token;
+    QVERIFY2(gssStart(&client, QStringLiteral("ldap/%1@CORP.EXAMPLE.COM")
+                                    .arg(fixture.provisioned.dcHost),
+                      &token, &error),
+             qPrintable(error));
+
+    QTcpSocket socket;
+    socket.connectToHost(QHostAddress::LocalHost, fixture.server->serverPort());
+    QVERIFY(socket.waitForConnected(3000));
+
+    const BindReply challenge =
+        exchange(socket, saslBindRequest(1, spnegoInitToken(token), "GSS-SPNEGO"));
+    QVERIFY(challenge.parsed);
+    QCOMPARE(challenge.resultCode, 14);
+
+    const QByteArray apRep = spnegoResponseToken(challenge.saslCreds);
+    QVERIFY(!apRep.isEmpty());
+    QByteArray continuation;
+    QVERIFY2(gssStep(&client, apRep, &continuation, &error), qPrintable(error));
+
+    // accept-completed ends the GSS-SPNEGO exchange: the client seals its very
+    // next LDAP PDU, with no empty follow-up bind and no layer selection.
+    QByteArray sealedRequest;
+    QVERIFY2(gssWrapClient(&client, searchRequest(2, fixture.provisioned.baseDn), 1,
+                           &sealedRequest, nullptr, &error),
+             qPrintable(error));
+    socket.write(saslFrame(sealedRequest));
+    socket.flush();
+
+    const QByteArray replyToken = readSaslFrame(socket);
+    QVERIFY(!replyToken.isEmpty());
+    QByteArray plain;
+    int confState = 0;
+    QVERIFY2(gssUnwrapClient(&client, replyToken, &plain, &confState, &error), qPrintable(error));
+    QVERIFY(confState);
+    QVERIFY(plain.contains(fixture.provisioned.baseDn.toUtf8()));
 }
 
 void KerberosTest::wrappedLdapSessionRc4()

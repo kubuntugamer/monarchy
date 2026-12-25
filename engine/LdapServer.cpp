@@ -2307,6 +2307,26 @@ void LdapServer::pump(ClientState *st, QSslSocket *sock) {
     else
         st->buffer.append(sock->readAll());
 
+    // A GSS-SPNEGO Kerberos bind ends at the accept-completed reply that
+    // carries the AP-REP: Samba's DRS client seals its very next LDAP PDU at
+    // once and sends neither the empty GSS-SPNEGO bind `net ads join` sends
+    // nor an RFC 4752 layer choice. Those bytes begin with the 4-octet length
+    // prefix rather than the LDAP SEQUENCE tag, so they cannot be a follow-up
+    // BindRequest; the context completes here at confidentiality and the bytes
+    // go to the unframer.
+    if (!saslLayerActive(st) && st->saslStage == 1 && st->gssSpnego
+        && !st->buffer.isEmpty() && quint8(st->buffer.at(0)) != 0x30) {
+        if (!adoptGssContext(st, 0x04)) {
+            sock->disconnectFromHost();
+            return;
+        }
+        st->gssMaxBuf = 0;
+        st->raw.append(st->buffer);
+        st->buffer.clear();
+        emit requestReceived(QStringLiteral("Kerberos bind: %1 (layer confidentiality)")
+                                 .arg(st->authenticatedDn));
+    }
+
     // Process complete messages.
     while (true) {
         // With a GSS-API security layer active the wire carries length-prefixed
@@ -3490,17 +3510,23 @@ QByteArray LdapServer::handleModify(int msgId, const QByteArray &payload) {
     return makeLdapResult(msgId, 0x67, rcode);
 }
 
-QByteArray LdapServer::completeGssBind(ClientState *st, int msgId, int layer,
-                                       bool wrapAuthorizationId)
+bool LdapServer::adoptGssContext(ClientState *st, int layer)
 {
     st->authenticatedDn = st->gssClientDn;
     st->saslStage = 0;
     st->gssClientDn.clear();
+    st->gssLayer = layer;
     // The verified PAC is the authority for what this session may do.
     st->gssHasIdentity = !st->gssPac.isEmpty()
                          && Pac::readIdentity(st->gssPac, &st->gssIdentity);
     st->gssPac.clear();
-    if (st->authenticatedDn.isEmpty())
+    return !st->authenticatedDn.isEmpty();
+}
+
+QByteArray LdapServer::completeGssBind(ClientState *st, int msgId, int layer,
+                                       bool wrapAuthorizationId)
+{
+    if (!adoptGssContext(st, layer))
         return makeBindResponse(msgId, 49);
 
     // RFC 4752 has the server prove the layer by returning the wrapped
