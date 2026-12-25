@@ -13,6 +13,7 @@
 
 #include "Asn1.h"
 #include "Drs.h"
+#include "DrsClient.h"
 #include "Gss.h"
 #include "Krb5.h"
 #include "LdapServer.h"
@@ -644,6 +645,39 @@ private slots:
     // mechanism with a fresh context (NT_STATUS_LOGON_FAILURE), a GSS-framed
     // mechToken was a decode error in a DCE-style initiator, and an unanswered
     // mechListMIC ended the bind with NT_STATUS_RPC_PROTOCOL_ERROR.
+    // Over DRSUAPI an OID-string attribute (oMSyntax 6) carries a 32-bit ATTID
+    // and never the dotted text the LDAP side serves: the high word is the
+    // prefix-table index and the low word the last sub-identifier. Samba 4.24.7
+    // sends attributeSyntax 2.5.5.17 for objectSid as 0x00080011; reading those
+    // four bytes as UTF-16 stored two control characters, which is the `EQg=` and
+    // `CA==` a partner measured on the schema. Both directions are pinned here
+    // through the same table the pull and the DsAddEntry writer use.
+    void oidAttributesTravelAsAttids()
+    {
+        QCOMPARE(Drs::oidFromAttid(0x00080011u), QStringLiteral("2.5.5.17"));
+        QCOMPARE(Drs::oidFromAttid(0x0008000Au), QStringLiteral("2.5.5.10"));
+        QCOMPARE(Drs::oidFromAttid(0x00080009u), QStringLiteral("2.5.5.9"));
+        QCOMPARE(Drs::oidFromAttid(0x00080002u), QStringLiteral("2.5.5.2"));
+        QCOMPARE(Drs::oidFromAttid(0x0009065Fu), QStringLiteral("1.2.840.113556.1.4.1631"));
+        QVERIFY(Drs::oidFromAttid(0x00FF0001u).isEmpty()); // an index outside the table
+        for (quint32 attid : {0x00080011u, 0x0008000Au, 0x00080009u, 0x00080002u,
+                              0x0009065Fu, 0x00090290u})
+            QCOMPARE(Drs::attidFromOid(Drs::oidFromAttid(attid)), attid);
+        QCOMPARE(Drs::attidFromOid(QStringLiteral("1.2.840.113556.1.4.656")), 0x00090290u);
+        QCOMPARE(Drs::attidFromOid(QStringLiteral("9.9.9")), 0u);
+
+        // A pulled value decodes to the dotted OID...
+        QCOMPARE(DrsWire::attributeValueText(0x00020020u, QByteArrayLiteral("\x11\x00\x08\x00")),
+                 QStringLiteral("2.5.5.17"));
+        // ...and the writer half encodes the dotted OID back to those same four
+        // bytes, so a schema object this DC publishes carries the ATTID a stock
+        // DC reads rather than UTF-16 text it would take for a string.
+        QCOMPARE(Drs::attributeValueBytes(0x00020020u, QStringLiteral("2.5.5.17")),
+                 (QList<QByteArray>() << QByteArrayLiteral("\x11\x00\x08\x00")));
+        QCOMPARE(Drs::attributeValueBytes(0x00020020u, QStringLiteral("9.9.9")),
+                 QList<QByteArray>());
+    }
+
     void aKerberosBindCompletesTheDceExchange()
     {
         DrsServer server;

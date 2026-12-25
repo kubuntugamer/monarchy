@@ -713,6 +713,15 @@ QString valueText(quint32 attid, const QByteArray &bytes)
         const QString dn = dsNameValueToDn(bytes);
         return dn.isEmpty() ? fromUtf16(bytes) : dn;
     }
+    case 6: // OID string: the wire carries the four-byte ATTID, not the text
+    {
+        if (bytes.size() == 4) {
+            const QString oid = Drs::oidFromAttid(readLe32(bytes, 0));
+            if (!oid.isEmpty())
+                return oid;
+        }
+        return fromUtf16(bytes);
+    }
     case 4:  // octet string with no better form: hex, not a misread string
         return QString::fromLatin1(bytes.toHex());
     default:
@@ -1623,6 +1632,13 @@ bool parseGetNCChangesReply(const QByteArray &stub, QList<DirectoryObject> *obje
             return false;
     }
     return true;
+}
+
+// One attribute value as the store keeps it, exposed so the syntax table can be
+// driven without a socket.
+QString attributeValueText(quint32 attid, const QByteArray &bytes)
+{
+    return valueText(attid, bytes);
 }
 
 } // namespace DrsWire

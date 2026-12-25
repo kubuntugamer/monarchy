@@ -92,6 +92,18 @@ QString attributeNameForId(quint32 attid);
 quint32 attributeIdForName(const QString &name); // case-insensitive
 quint8 attributeSyntaxForId(quint32 attid);
 
+// The ATTID-to-OID pair of rules from the same section: the high word of an
+// ATTID is the prefix-table index, the low word its last sub-identifier. Values
+// of an OID-string attribute (oMSyntax 6) travel over DRSUAPI as that 32-bit
+// ATTID — attributeSyntax, attributeID and governsID among them — so a pull
+// needs both directions to hold the dotted text the LDAP side serves.
+QString oidFromAttid(quint32 attid);
+quint32 attidFromOid(const QString &oid);
+
+// The store's text for one attribute value, back into the bytes its syntax
+// gives it — the writer half of the same table a pull reads through.
+QList<QByteArray> attributeValueBytes(quint32 attid, const QString &text);
+
 // The attribute set a DsAddEntry call carries for one object: objectClass as
 // the drsuapi_DsObjectClassId words a GetNCChanges reply would carry it in, and
 // every other attribute in the syntax its ATTID names. This is the writer half

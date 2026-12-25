@@ -437,6 +437,16 @@ QList<QByteArray> encodeAttributeValues(quint32 attid, const QString &text)
             out.append(bytes);
             break;
         }
+        case 6: // OID string: the four-byte ATTID, not the dotted text
+        {
+            const quint32 attid = Drs::attidFromOid(part.trimmed());
+            if (attid == 0)
+                return {};
+            QByteArray bytes;
+            putLe32(bytes, attid);
+            out.append(bytes);
+            break;
+        }
         case 127: // DN: a DSNAME attribute value, not a character string
             out.append(attributeDsNameBytes(part, objectGuidFor(part)));
             break;
@@ -785,9 +795,12 @@ Node uptodatenessV1Node(const QUuid &invocationId, quint64 usn)
 // the schema container's prefixMap blob (BDSD, version 0, count, 12-byte
 // descriptors, then the DER OIDs) on a stock Samba 4.24.7, whose own DsBind
 // serves the same map.
-QList<QPair<quint32, QByteArray>> prefixEntries()
-{
-    static const struct { quint32 id; const char *prefix; } kTable[] = {
+namespace {
+struct PrefixEntry {
+    quint32 id;
+    const char *prefix;
+};
+const PrefixEntry kPrefixEntries[] = {
         {0x00000000u, "2.5.4"},
         {0x00000001u, "2.5.6"},
         {0x00000002u, "1.2.840.113556.1.2"},
@@ -829,11 +842,68 @@ QList<QPair<quint32, QByteArray>> prefixEntries()
         {0x00000026u, "1.3.6.1.1.1.2"},
         {0x00000027u, "1.3.6.1.4.1.7165.4.1"},
         {0x00000028u, "1.3.6.1.4.1.7165.4.2"},
-    };
+};
+} // namespace
+
+QList<QPair<quint32, QByteArray>> prefixEntries()
+{
     QList<QPair<quint32, QByteArray>> list;
-    for (const auto &entry : kTable)
+    for (const PrefixEntry &entry : kPrefixEntries)
         list.append(qMakePair(entry.id, berOid(QString::fromLatin1(entry.prefix))));
     return list;
+}
+
+// MS-DRSR §5.12.2, the other direction of the same map: an ATTID's high word is
+// the prefix-table index and its low word the last sub-identifier. Values of an
+// OID-string attribute (oMSyntax 6, attributeSyntax 2.5.5.2 — attributeSyntax,
+// attributeID and governsID among them) travel over DRSUAPI as that 32-bit
+// ATTID and never as the dotted text the LDAP side serves, so a pull that read
+// them as strings stored the four bytes as two characters: attributeSyntax
+// 2.5.5.17 arrived as 11 00 08 00 and was served as two control characters.
+// Measured on a Samba 4.24.7 pull: CN=Object-Sid carries 0x00080011, CN=Object-
+// Guid 0x0008000A, CN=Attribute-Syntax itself 0x00080002.
+QString prefixOidFromAttid(quint32 attid)
+{
+    const quint32 index = attid >> 16;
+    quint32 last = attid & 0xffffu;
+    // A sub-identifier of 16384 or more sets the top bit of the low word and
+    // keeps the rest of the value in the low 14 bits.
+    if (last >= 32768u)
+        last = (last - 32768u) + 16384u;
+    for (const PrefixEntry &entry : kPrefixEntries) {
+        if (entry.id == index)
+            return QStringLiteral("%1.%2")
+                .arg(QString::fromLatin1(entry.prefix))
+                .arg(last);
+    }
+    return QString();
+}
+
+quint32 prefixAttidFromOid(const QString &oid)
+{
+    const int dot = oid.lastIndexOf(QLatin1Char('.'));
+    if (dot <= 0)
+        return 0;
+    const QString prefix = oid.left(dot);
+    bool ok = false;
+    quint32 last = oid.mid(dot + 1).toUInt(&ok);
+    if (!ok)
+        return 0;
+    quint32 index = 0xffffffffu;
+    for (const PrefixEntry &entry : kPrefixEntries) {
+        if (prefix.compare(QLatin1String(entry.prefix), Qt::CaseInsensitive) == 0) {
+            index = entry.id;
+            break;
+        }
+    }
+    if (index == 0xffffffffu)
+        return 0; // a prefix outside the table has no ATTID
+    if (last >= 16384u) {
+        if (last >= 32768u)
+            return 0;
+        last = (last - 16384u) + 32768u;
+    }
+    return (index << 16) | last;
 }
 
 // The class half of the prefix map: the drsuapi_DsObjectClassId a class's
@@ -2828,6 +2898,21 @@ QList<QPair<quint32, QByteArray>> prefixTable()
 QByteArray partialBinaryOid(const char *oidText)
 {
     return berOid(QString::fromLatin1(oidText));
+}
+
+QString oidFromAttid(quint32 attid)
+{
+    return prefixOidFromAttid(attid);
+}
+
+quint32 attidFromOid(const QString &oid)
+{
+    return prefixAttidFromOid(oid);
+}
+
+QList<QByteArray> attributeValueBytes(quint32 attid, const QString &text)
+{
+    return encodeAttributeValues(attid, text);
 }
 
 // Stable per-DC identity, derived from the domain SID and DC name so cursors

@@ -137,6 +137,10 @@ QByteArray updateRefsRequest(const QByteArray &handle, const QString &ncDn,
                              const QUuid &destDsa, const QString &destDsaName,
                              quint32 options);
 
+// One attribute value decoded to the text the store keeps, the same way a pull
+// decodes it — the syntax table is the whole of the behaviour, with no socket.
+QString attributeValueText(quint32 attid, const QByteArray &bytes);
+
 } // namespace DrsWire
 
 class DrsClient : public QObject
