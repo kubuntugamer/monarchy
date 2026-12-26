@@ -3995,6 +3995,26 @@ QByteArray LdapServer::makeSearchEntry(int msgId, const DirectoryObject &o,
                 continue;
             }
         }
+        // invocationId is GUID syntax (1.2.840.113556.1.2.115) and AD serves
+        // sixteen raw octets. Serving the stored text made Samba's
+        // get_invocation_id() read 16 bytes out of 32 ("ofs[16] size[32]") and
+        // abandon the pull after the sealed LDAP search. A store that pulled
+        // the value before the decoder knew the syntax kept the wire octets as
+        // dashless hex, so that form goes out as those same octets; a dashed
+        // UUID string is ordered into wire form by guidBytes.
+        if (key == QLatin1String("invocationid")) {
+            const QString stored = it.value().trimmed();
+            const QByteArray guid =
+                (stored.size() == 32 && !stored.contains(QLatin1Char('-'))
+                 && !stored.contains(QLatin1Char('{')))
+                    ? QByteArray::fromHex(stored.toLatin1())
+                    : guidBytes(stored);
+            if (!guid.isEmpty()) {
+                addRawAttr(it.key(), guid);
+                emitted.append(key);
+                continue;
+            }
+        }
         addAttr(it.key(), values);
         emitted.append(key);
     }

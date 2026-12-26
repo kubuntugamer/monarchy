@@ -51,6 +51,9 @@ constexpr quint32 kAttidInstanceType = 0x00020001u;
 constexpr quint32 kAttidWhenCreated = 0x00020002u;
 constexpr quint32 kAttidName = 0x00090001u;
 constexpr quint32 kAttidObjectGuid = 0x00090002u;
+// invocationId is 1.2.840.113556.1.2.115 with GUID syntax: a pull carries the
+// sixteen octets, and reading them as a plain octet string stored 32 hex chars.
+constexpr quint32 kAttidInvocationId = 0x00020073u;
 // isDeleted is 1.2.840.113556.1.2.48, not 1.2.840.113556.1.4.3: the latter is
 // replPropertyMetaData, so reading the flag from it named every tombstone
 // after the wrong attribute. Measured on a stock 4.24.7 DC, whose schema
@@ -672,7 +675,8 @@ QString attributeName(quint32 attid)
 QString valueText(quint32 attid, const QByteArray &bytes)
 {
     switch (attid) {
-    case kAttidObjectGuid: {
+    case kAttidObjectGuid:
+    case kAttidInvocationId: {
         const QUuid guid = guidFromBytes(bytes);
         return guid.isNull() ? QString() : guid.toString();
     }

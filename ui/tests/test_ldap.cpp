@@ -269,6 +269,7 @@ private slots:
     void refusesUnknownCriticalControl();
     void acceptsPermissiveModifyControl();
     void objectSidIsBinaryOnTheWire();
+    void invocationIdIsBinaryOnTheWire();
     void pwdLastSetIsNtTimeOnTheWire();
     void derivesTheCategoryAndAccountTypeClientsFilterOn();
     void understandsTheBitwiseFiltersAducSends();
@@ -580,6 +581,54 @@ void LdapTest::objectSidIsBinaryOnTheWire()
     QCOMPARE(values.size(), 1);
     QCOMPARE(values.first(), Ndr::sidFromString(sidText));
     QVERIFY(values.first().startsWith(QByteArray("\x01\x05", 2)));
+}
+
+// invocationId is GUID syntax (1.2.840.113556.1.2.115), and AD serves sixteen
+// raw octets. Serving the stored text made Samba's samdb.get_invocation_id()
+// read 16 bytes out of a 32-byte value ("not all bytes consumed ofs[16]
+// size[32]") and stop the pull. A provisioned store holds a UUID string, a
+// pulled one used to hold the wire octets as dashless hex; both go out as the
+// same sixteen bytes.
+void LdapTest::invocationIdIsBinaryOnTheWire()
+{
+    const QUuid guid =
+        QUuid::fromString(QStringLiteral("{e35da5aa-cf06-8249-b587-91a20233171a}"));
+    QVERIFY(!guid.isNull());
+    const QByteArray wire = wireGuid(guid);
+
+    const QStringList storedForms = {guid.toString(QUuid::WithoutBraces),
+                                     QString::fromLatin1(wire.toHex())};
+    for (const QString &stored : storedForms) {
+        DirectoryObject settings;
+        settings.id = QStringLiteral("CN=NTDS Settings,CN=DC1,CN=Servers," 
+                                     "CN=Default-First-Site-Name,CN=Sites,"
+                                     "CN=Configuration,DC=corp,DC=example,DC=com");
+        settings.name = QStringLiteral("NTDS Settings");
+        settings.kind = ObjectKind::Container;
+        settings.attributes.insert(QStringLiteral("objectClass"),
+                                   QStringLiteral("top;nTDSDSA"));
+        settings.attributes.insert(QStringLiteral("invocationId"), stored);
+
+        LdapServer server;
+        server.setObjects({settings});
+        QVERIFY(server.listen(0));
+
+        QTcpSocket client;
+        client.connectToHost(QHostAddress::LocalHost, server.serverPort());
+        QVERIFY(client.waitForConnected(3000));
+        Reader reader(&client);
+        authenticate(client, reader, kSampleUserDn);
+
+        client.write(searchRequest(2, settings.id.toLatin1()));
+        const QByteArray message = reader.next();
+        QVERIFY(!message.isEmpty());
+        QCOMPARE(operationTag(message), 0x64); // searchResEntry
+
+        const QList<QByteArray> values =
+            entryAttribute(message, QByteArray("invocationId"));
+        QCOMPARE(values.size(), 1);
+        QCOMPARE(values.first(), wire);
+    }
 }
 
 // AD gives every object an objectGUID, and clients key on it: the replication
