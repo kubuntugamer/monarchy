@@ -269,6 +269,12 @@ struct ChainEntry {
     QByteArray attidsPacked;                    // le32 per ATTR, in wire order
     QHash<quint32, QByteArray> firstValue;      // attid -> first value bytes
     QHash<quint32, QList<QByteArray>> values;   // attid -> every value, in order
+    // pMetaDataExt: one drsuapi_DsReplicaMetaData per attribute, in order.
+    quint32 metaCount = 0;
+    quint32 metaVersion = 0;
+    quint64 metaChangeTime = 0;
+    QByteArray metaInvocation;
+    quint64 metaUsn = 0;
 };
 
 bool walkDsName(Ndr::Reader *reader, QString *dn)
@@ -372,6 +378,37 @@ bool walkChain(Ndr::Reader *reader, QList<ChainEntry> *entries)
     if (isNcHead == 0) {
         if (!reader->skip(16)) // the parent GUID body
             return false;
+    }
+    if (metaDataRef != 0) {
+        quint32 arrayCount = 0;
+        quint32 propCount = 0;
+        if (!reader->u32(&arrayCount))
+            return false;
+        reader->align(8);
+        if (!reader->u32(&propCount) || propCount != arrayCount)
+            return false;
+        reader->align(8);
+        entry.metaCount = propCount;
+        for (quint32 i = 0; i < propCount; ++i) {
+            quint32 version = 0;
+            quint64 usn = 0;
+            QByteArray stamp;
+            QByteArray invocation;
+            if (!reader->u32(&version))
+                return false;
+            reader->align(8);
+            if (!reader->bytes(8, &stamp) || !reader->bytes(16, &invocation))
+                return false;
+            reader->align(8);
+            if (!reader->u64(&usn))
+                return false;
+            if (i == 0) {
+                entry.metaVersion = version;
+                entry.metaChangeTime = readLe64(stamp, 0);
+                entry.metaInvocation = invocation;
+                entry.metaUsn = usn;
+            }
+        }
     }
     entries->append(entry);
     return true;
@@ -1560,6 +1597,97 @@ private slots:
                  Ndr::utf16le(QStringLiteral("Administrator")));
         QCOMPARE(user->firstValue.value(0x00020001u), packed(4));
         QCOMPARE(user->firstValue.value(0x00090002u).size(), 16);
+    }
+
+    // Samba's object conversion refuses an object whose attribute block is not
+    // paired with one DsReplicaMetaData per attribute in the same order
+    // (WERR_FOOBAR from dsdb_convert_object_ex when meta_data_ctr is NULL or
+    // its count differs), and refuses an all-zero originating GUID with
+    // WERR_DS_SRC_GUID_MISMATCH. The reply now carries pMetaDataExt on every
+    // element: the attribute count, the reply's invocation GUID, each object's
+    // whenChanged in seconds since 1601 (NTTIME_1sec) and its USN.
+    void getNCChangesReplyCarriesMetaDataPerAttribute()
+    {
+        DirectoryObject domain;
+        domain.id = QStringLiteral("DC=corp,DC=example,DC=com");
+        domain.name = QStringLiteral("corp.example.com");
+        domain.type = QStringLiteral("Domain");
+        domain.attributes.insert(QStringLiteral("whenChanged"),
+                                 QStringLiteral("2026-01-02T03:04:05Z"));
+        domain.attributes.insert(QStringLiteral("uSNChanged"), QStringLiteral("4321"));
+
+        DirectoryObject user;
+        user.id = QStringLiteral("CN=Administrator,CN=Users,DC=corp,DC=example,DC=com");
+        user.name = QStringLiteral("Administrator");
+        user.type = QStringLiteral("User");
+        user.attributes.insert(QStringLiteral("sAMAccountName"),
+                               QStringLiteral("Administrator"));
+        user.attributes.insert(QStringLiteral("objectSid"),
+                               QStringLiteral("S-1-5-21-1-2-3-500"));
+        user.attributes.insert(QStringLiteral("whenChanged"),
+                               QStringLiteral("2026-03-04T05:06:07Z"));
+        user.attributes.insert(QStringLiteral("uSNChanged"), QStringLiteral("5555"));
+
+        DrsServer server;
+        server.setConfig(config());
+        server.setObjectProvider([&domain, &user]() { return QList<DirectoryObject>{domain, user}; });
+
+        const QByteArray bindReply = server.handleCall(0, bindRequest());
+        const QByteArray handle = bindReply.mid(64, 20);
+        const QByteArray reply = server.handleCall(
+            3, getNcChangesRequest(handle, QStringLiteral("DC=corp,DC=example,DC=com")));
+
+        Ndr::Reader reader(reply);
+        QVERIFY(reader.skip(148));
+        QString pNcDn;
+        QVERIFY(walkDsName(&reader, &pNcDn));
+        quint32 ignored = 0;
+        for (int i = 0; i < 5; ++i)
+            QVERIFY(reader.u32(&ignored));
+        QVERIFY(reader.skip(16));
+        reader.align(8);
+        quint64 high = 0, last = 0;
+        QVERIFY(reader.u64(&high));
+        QVERIFY(reader.u64(&last));
+        quint32 prefixCount = 0;
+        QVERIFY(reader.u32(&prefixCount));
+        QVector<quint32> lengths;
+        for (quint32 i = 0; i < prefixCount; ++i) {
+            quint32 ndx = 0, length = 0, ref = 0;
+            QVERIFY(reader.u32(&ndx));
+            QVERIFY(reader.u32(&length));
+            QVERIFY(reader.u32(&ref));
+            lengths.append(length);
+        }
+        for (quint32 length : lengths) {
+            quint32 maxCount = 0;
+            QVERIFY(reader.u32(&maxCount));
+            QByteArray oid;
+            QVERIFY(reader.bytes(int(length), &oid));
+        }
+        QList<ChainEntry> entries;
+        QVERIFY(walkChain(&reader, &entries));
+        QCOMPARE(entries.size(), 2);
+
+        const QByteArray invocation = reply.mid(24, 16); // uuidInvocIdSrc
+        QVERIFY(invocation != QByteArray(16, '\0'));
+        const auto secondsSince1601 = [](const char *iso) {
+            return quint64(QDateTime::fromString(QString::fromLatin1(iso), Qt::ISODate)
+                               .toSecsSinceEpoch()
+                           + 11644473600LL);
+        };
+        for (const ChainEntry &entry : entries) {
+            QCOMPARE(entry.metaCount, entry.attrCount);
+            QCOMPARE(entry.metaVersion, quint32(1));
+            QCOMPARE(entry.metaInvocation, invocation);
+            if (entry.dn.startsWith(QStringLiteral("DC="))) {
+                QCOMPARE(entry.metaChangeTime, secondsSince1601("2026-01-02T03:04:05Z"));
+                QCOMPARE(entry.metaUsn, quint64(4321));
+            } else {
+                QCOMPARE(entry.metaChangeTime, secondsSince1601("2026-03-04T05:06:07Z"));
+                QCOMPARE(entry.metaUsn, quint64(5555));
+            }
+        }
     }
 
     // A DC holds the forest's configuration and schema partitions as naming

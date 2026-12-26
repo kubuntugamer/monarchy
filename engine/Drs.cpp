@@ -709,11 +709,61 @@ Node attrBlockNode(const QList<AttrValue> &attrs, Referents &refs)
     return block;
 }
 
+// The USN a partner sees for an object: the store's uSNChanged when it has a
+// real one, otherwise a stable value in the store's own USN space (see
+// DrsServer::storeUsn). The reply's pMetaDataExt carries the same number.
+quint64 storeUsnOf(const DirectoryObject &object)
+{
+    bool ok = false;
+    const quint64 stored =
+        object.attributes.value(QStringLiteral("uSNChanged")).toULongLong(&ok);
+    if (ok && stored != 0)
+        return stored;
+    return 1u + quint64(qHash(object.id)) % 999u;
+}
+
+// REPLENTINFLIST.pMetaDataExt: drsuapi_DsReplicaMetaDataCtr behind a unique
+// pointer. Samba's client refuses an object whose attribute block is not
+// paired with one metadata record per attribute in the same order
+// (source4/dsdb/repl/replicated_objects.c dsdb_convert_object_ex: WERR_FOOBAR
+// when meta_data_ctr is NULL or its count differs), and refuses an all-zero
+// originating GUID with WERR_DS_SRC_GUID_MISMATCH. The wire form measured on a
+// Samba 4.24.7 reply (and read back by DrsWire::parseGetNCChangesReply): the
+// array's own count, then the struct's count, then one 40-byte record per
+// attribute — dwVersion, padding, the NTTIME_1sec stamp, the originating DSA
+// GUID and its USN. NTTIME_1sec travels in seconds since 1601:
+// ndr_push_NTTIME_1sec divides a NTTIME by 10^7 before pushing a hyper.
+Node metaDataNode(quint32 count, const QDateTime &changed, const QUuid &invocation,
+                  quint64 usn)
+{
+    Node meta;
+    meta.spine.append(u32Piece(count)); // the conformant array's max count
+    Node::Piece ctrCount = u32Piece(count);
+    ctrCount.align = 8;
+    meta.spine.append(ctrCount);        // drsuapi_DsReplicaMetaDataCtr.count
+    const quint64 seconds = changed.isValid()
+        ? quint64(changed.toSecsSinceEpoch() + 11644473600LL)
+        : 0u;
+    QByteArray record;
+    putLe32(record, 1u);                            // dwVersion
+    putLe32(record, 0u);                            // pad to the 8-aligned stamp
+    putLe64(record, seconds);                       // originating_change_time
+    record.append(guidBytes(invocation));           // originating_invocation_id
+    putLe64(record, usn);                           // originating_usn
+    for (quint32 i = 0; i < count; ++i) {
+        Node::Piece entry;
+        entry.align = 8;
+        entry.bytes = record;
+        meta.spine.append(entry);
+    }
+    return meta;
+}
+
 // One chain element plus, recursively, the rest of the list. Peer walk order
 // of the deferrals: the next element first, then the DSNAME, then the
-// attribute array, then the parent GUID.
+// attribute array, then the parent GUID, then the metadata array.
 Node chainElement(int index, const QList<DirectoryObject> &batch,
-                  const QString &baseDn, Referents &refs)
+                  const QString &baseDn, const QUuid &invocation, Referents &refs)
 {
     const DirectoryObject object = batch.at(index);
     const QString dn = object.id;
@@ -732,10 +782,12 @@ Node chainElement(int index, const QList<DirectoryObject> &batch,
     element.spine.append(u32Piece(attrs.isEmpty() ? 0 : refs.take())); // pAttr
     element.spine.append(u32Piece(ncHead ? 1u : 0u));       // fIsNCPrefix
     element.spine.append(u32Piece(ncHead ? 0u : refs.take())); // pParentGuid
-    element.spine.append(u32Piece(0u));                     // pMetaDataExt: none
+    // Always non-null: Samba's conversion dereferences meta_data_ctr even when
+    // the attribute count is zero, so a count of zero is still a body.
+    element.spine.append(u32Piece(refs.take()));            // pMetaDataExt
 
     if (index + 1 < batch.count())
-        element.children.append(chainElement(index + 1, batch, baseDn, refs));
+        element.children.append(chainElement(index + 1, batch, baseDn, invocation, refs));
     element.children.append(dsNameNode(dn, guid, sidText));
     if (!attrs.isEmpty())
         element.children.append(attrBlockNode(attrs, refs));
@@ -744,6 +796,13 @@ Node chainElement(int index, const QList<DirectoryObject> &batch,
         parent.spine.append(guidPiece(objectGuidFor(dn.section(QLatin1Char(','), 1))));
         element.children.append(parent);
     }
+    QDateTime changed = QDateTime::fromString(
+        object.attributes.value(QStringLiteral("whenChanged")), Qt::ISODate);
+    if (!changed.isValid())
+        changed = QDateTime::fromString(
+            object.attributes.value(QStringLiteral("whenCreated")), Qt::ISODate);
+    element.children.append(metaDataNode(quint32(attrs.count()), changed, invocation,
+                                         storeUsnOf(object)));
     return element;
 }
 
@@ -1951,7 +2010,7 @@ QByteArray DrsServer::drsGetNCChanges(const QByteArray &stub)
             // The chain is rooted at the NC the request named, not always at the
             // domain: a configuration-NC cycle lists configuration objects under
             // the configuration root.
-            chain = chainElement(0, batch, replyNcDn, refs);
+            chain = chainElement(0, batch, replyNcDn, invocation, refs);
             QByteArray chainBytes;
             flatten(chain, chainBytes, 0);
             numBytes = quint32(chainBytes.size());
@@ -3087,12 +3146,7 @@ quint64 DrsServer::storeUsn(const DirectoryObject &object) const
     // value below the store's own USN space (writing starts at 1001), so it is
     // still delivered but can never push a partner's cursor past a change the
     // store writes later.
-    bool ok = false;
-    const quint64 stored =
-        object.attributes.value(QStringLiteral("uSNChanged")).toULongLong(&ok);
-    if (ok && stored != 0)
-        return stored;
-    return 1u + quint64(qHash(object.id)) % 999u;
+    return storeUsnOf(object);
 }
 
 QByteArray DrsServer::handleCall(quint16 opnum, const QByteArray &stub)
