@@ -1898,15 +1898,6 @@ QByteArray DrsServer::drsGetNCChanges(const QByteArray &stub)
         while (changed.count() > int(cap))
             changed.removeLast();
     }
-    const int batchCount = changed.count();
-    QList<DirectoryObject> batch;
-    for (const QPair<quint64, DirectoryObject> &entry : changed)
-        batch.append(entry.second);
-    // storeUsn() keeps an object with no real uSNChanged below the store's own
-    // USN space (writing starts at 1001), so the highest value in the batch is
-    // always a safe cursor: it can never sit above a change written later.
-    const quint64 deliveredUsn =
-        batch.isEmpty() ? fromUsn[0] : changed[batchCount - 1].first;
 
     // The reply arm: V6 shape for V8/V10 requests, V1 for V5, spine then
     // deferred bodies (pNC, vector, prefix table, object chain).
@@ -1918,71 +1909,105 @@ QByteArray DrsServer::drsGetNCChanges(const QByteArray &stub)
     const QUuid sourceDsa = m_sourceDsaGuid.isNull()
         ? Drs::sourceDsaGuid(m_config.domainSid, dsaName())
         : m_sourceDsaGuid;
-
-    // The object chain is rendered first: cNumBytes reports the size of the
-    // returned object data, and the chain goes out as the arm's last body.
-    Referents refs;
-    Node chain;
-    quint32 numBytes = 0;
-    if (!batch.isEmpty()) {
-        // The chain is rooted at the NC the request named, not always at the
-        // domain: a configuration-NC cycle lists configuration objects under
-        // the configuration root.
-        chain = chainElement(0, batch, ncDn.isEmpty() ? QString(baseDn()) : ncDn, refs);
-        QByteArray chainBytes;
-        flatten(chain, chainBytes, 0);
-        numBytes = quint32(chainBytes.size());
-    }
-
-    Node arm;
-    arm.spine.append(guidPiece(sourceDsa)); // uuidDsaObjSrc
-    arm.spine.append(guidPiece(invocation)); // uuidInvocIdSrc
-    arm.spine.append(u32Piece(haveNc || targeted ? refs.take() : 0)); // pNC ref
-    for (int i = 0; i < 3; ++i) // usnvecFrom echoes the request
-        arm.spine.append(u64Piece(fromUsn[i]));
-    arm.spine.append(u64Piece(deliveredUsn)); // usnvecTo.usnHighObjUpdate
-    arm.spine.append(u64Piece(0));            // usnReserved
-    arm.spine.append(u64Piece(deliveredUsn)); // usnHighPropUpdate
-    arm.spine.append(u32Piece(refs.take())); // pUpToDateVecSrc
-    arm.spine.append(u32Piece(kPrefixEntryCount)); // PrefixTableSrc.PrefixCount
-    arm.spine.append(u32Piece(refs.take())); // pPrefixEntry
-    arm.spine.append(u32Piece(ret));         // ulExtendedRet
-    arm.spine.append(u32Piece(quint32(batchCount)));
-    arm.spine.append(u32Piece(numBytes));    // cNumBytes
-    arm.spine.append(u32Piece(batch.isEmpty() ? 0 : refs.take())); // pObjects
-    arm.spine.append(u32Piece(capped ? 1u : 0u));                  // fMoreData
-    if (outVersion == 6) {
-        arm.spine.append(u32Piece(quint32(all.count()))); // cNumNcSizeObjectsc
-        arm.spine.append(u32Piece(0u));                   // cNumNcSizeValues
-        arm.spine.append(u32Piece(0u));                   // cNumValues
-        arm.spine.append(u32Piece(0u));                   // rgValues: none
-        arm.spine.append(u32Piece(0u));                   // dwDRSError
-    }
-
     const QString replyNcDn =
         ncDn.isEmpty() ? QString(baseDn()) : ncDn;
-    if (haveNc)
-        arm.children.append(dsNameNode(replyNcDn,
-                                       objectGuidFor(replyNcDn),
-                                       m_config.domainSid));
-    arm.children.append(outVersion == 6
-        ? uptodatenessNode(invocation, deliveredUsn)
-        : uptodatenessV1Node(invocation, deliveredUsn));
-    arm.children.append(prefixTableNode(refs));
-    if (!batch.isEmpty()) {
-        arm.children.append(chain);
-    }
 
-    // The response: pdwOutVersion, the DRS_MSG_GETCHGREPLY union (tag, arm),
-    // then the call's trailing ErrorCode.
-    QByteArray armBytes;
-    flatten(arm, armBytes, 0);
-    Ndr::Writer writer;
-    writer.u32(outVersion); // pdwOutVersion
-    writer.u32(outVersion); // pmsgOut union tag
-    writer.bytes(armBytes);
-    writer.u32(kWerrOk);    // ErrorCode
-    return writer.take();
+    // Renders the reply for the first `count` changes. storeUsn() keeps an
+    // object with no real uSNChanged below the store's own USN space (writing
+    // starts at 1001), so the highest value in the batch is always a safe
+    // cursor: it can never sit above a change written later.
+    const auto buildReply = [&](int count, bool moreData) -> QByteArray {
+        QList<DirectoryObject> batch;
+        for (int i = 0; i < count; ++i)
+            batch.append(changed.at(i).second);
+        const quint64 deliveredUsn =
+            batch.isEmpty() ? fromUsn[0] : changed.at(count - 1).first;
+
+        // The object chain is rendered first: cNumBytes reports the size of the
+        // returned object data, and the chain goes out as the arm's last body.
+        Referents refs;
+        Node chain;
+        quint32 numBytes = 0;
+        if (!batch.isEmpty()) {
+            // The chain is rooted at the NC the request named, not always at the
+            // domain: a configuration-NC cycle lists configuration objects under
+            // the configuration root.
+            chain = chainElement(0, batch, replyNcDn, refs);
+            QByteArray chainBytes;
+            flatten(chain, chainBytes, 0);
+            numBytes = quint32(chainBytes.size());
+        }
+
+        Node arm;
+        arm.spine.append(guidPiece(sourceDsa)); // uuidDsaObjSrc
+        arm.spine.append(guidPiece(invocation)); // uuidInvocIdSrc
+        arm.spine.append(u32Piece(haveNc || targeted ? refs.take() : 0)); // pNC ref
+        for (int i = 0; i < 3; ++i) // usnvecFrom echoes the request
+            arm.spine.append(u64Piece(fromUsn[i]));
+        arm.spine.append(u64Piece(deliveredUsn)); // usnvecTo.usnHighObjUpdate
+        arm.spine.append(u64Piece(0));            // usnReserved
+        arm.spine.append(u64Piece(deliveredUsn)); // usnHighPropUpdate
+        arm.spine.append(u32Piece(refs.take())); // pUpToDateVecSrc
+        arm.spine.append(u32Piece(kPrefixEntryCount)); // PrefixTableSrc.PrefixCount
+        arm.spine.append(u32Piece(refs.take())); // pPrefixEntry
+        arm.spine.append(u32Piece(ret));         // ulExtendedRet
+        arm.spine.append(u32Piece(quint32(batch.count())));
+        arm.spine.append(u32Piece(numBytes));    // cNumBytes
+        arm.spine.append(u32Piece(batch.isEmpty() ? 0 : refs.take())); // pObjects
+        arm.spine.append(u32Piece(moreData ? 1u : 0u));                // fMoreData
+        if (outVersion == 6) {
+            arm.spine.append(u32Piece(quint32(all.count()))); // cNumNcSizeObjectsc
+            arm.spine.append(u32Piece(0u));                   // cNumNcSizeValues
+            arm.spine.append(u32Piece(0u));                   // cNumValues
+            arm.spine.append(u32Piece(0u));                   // rgValues: none
+            arm.spine.append(u32Piece(0u));                   // dwDRSError
+        }
+
+        if (haveNc)
+            arm.children.append(dsNameNode(replyNcDn,
+                                           objectGuidFor(replyNcDn),
+                                           m_config.domainSid));
+        arm.children.append(outVersion == 6
+            ? uptodatenessNode(invocation, deliveredUsn)
+            : uptodatenessV1Node(invocation, deliveredUsn));
+        arm.children.append(prefixTableNode(refs));
+        if (!batch.isEmpty())
+            arm.children.append(chain);
+
+        // The response: pdwOutVersion, the DRS_MSG_GETCHGREPLY union (tag, arm),
+        // then the call's trailing ErrorCode.
+        QByteArray armBytes;
+        flatten(arm, armBytes, 0);
+        Ndr::Writer writer;
+        writer.u32(outVersion); // pdwOutVersion
+        writer.u32(outVersion); // pmsgOut union tag
+        writer.bytes(armBytes);
+        writer.u32(kWerrOk);    // ErrorCode
+        return writer.take();
+    };
+
+    QByteArray reply = buildReply(changed.count(), capped);
+    // cMaxBytes (max_ndr_size) bounds the reply the partner can take: cut the
+    // batch until the rendered reply fits and flag fMoreData so it comes back.
+    // A capped reply that fits is left as it is.
+    if (maxBytes != 0 && reply.size() > int(maxBytes) && !changed.isEmpty()) {
+        int low = 0;
+        int high = changed.count();
+        while (low < high) {
+            const int mid = (low + high + 1) / 2;
+            if (buildReply(mid, true).size() <= int(maxBytes))
+                low = mid;
+            else
+                high = mid - 1;
+        }
+        // At least one object is returned when the list is not empty, so the
+        // partner's cursor always advances even if one object alone is over
+        // the cap.
+        const int fit = qMax(1, low);
+        const bool more = fit < changed.count() || capped;
+        reply = buildReply(fit, more);
+    }
+    return reply;
 }
 
 // DsBind (opnum 0): returns the handle every other call of the session

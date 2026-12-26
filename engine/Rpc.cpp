@@ -656,40 +656,6 @@ void RpcServer::handlePdu(Client *client, const QByteArray &pdu)
         const bool kerberosReply = signedReply && client->security.kerberos;
         const bool tokenReply = kerberosReply ? client->security.level >= 2 : signedReply;
 
-        // A Kerberos reply is sealed or signed with a GSS token of its own: the
-        // stub pads to a whole block and the token replaces the NTLM signature.
-        QByteArray payload = replyStub;
-        int pad = 0;
-        QByteArray kerberosToken;
-        if (kerberosReply && tokenReply) {
-            pad = (16 - (payload.size() % 16)) % 16;
-            payload.append(QByteArray(pad, '\0'));
-            if (client->security.privacy) {
-                const Gss::DceMessage sealed =
-                    Gss::dceSeal(payload, client->security.gss.sendSeq,
-                                 client->security.gss.etype, client->security.gss.key);
-                if (sealed.payload.size() != payload.size()) {
-                    if (client->canWrite())
-                        client->write(faultPdu(callId, FaultProtoError));
-                    return;
-                }
-                payload = sealed.payload;
-                kerberosToken = sealed.verifier;
-            } else {
-                kerberosToken = Gss::dceMic(payload, client->security.gss.sendSeq,
-                                            client->security.gss.etype, client->security.gss.key);
-            }
-            if (kerberosToken.isEmpty()) {
-                if (client->canWrite())
-                    client->write(faultPdu(callId, FaultProtoError));
-                return;
-            }
-            ++client->security.gss.sendSeq;
-        } else if (tokenReply) {
-            pad = (4 - (replyStub.size() % 4)) % 4;
-            payload.append(QByteArray(pad, '\0'));
-        }
-
         // Netlogon's provider signs the stub and its padding, and seals that
         // whole region under the channel key (MS-NRPC 3.1.4.2.1).
         const int signatureLength =
@@ -697,48 +663,121 @@ void RpcServer::handlePdu(Client *client, const QByteArray &pdu)
                 ? Schannel::signatureSize(client->security.schannelFlags)
                 : 16;
 
-        QByteArray response;
-        appendHeader(response, PduResponse, callId,
-                     quint16(kerberosReply ? kerberosToken.size()
-                                           : (tokenReply ? signatureLength : 0)));
-        putLe32(response, quint32(replyStub.size())); // alloc_hint
-        putLe16(response, contextId);
-        response.append(char(0)); // cancel_count
-        response.append(char(0)); // reserved
-        const int payloadStart = response.size();
-        response.append(payload);
-        if (kerberosReply) {
-            appendVerifier(response, client->security, quint8(pad), kerberosToken);
-        } else if (tokenReply && client->security.schannel) {
-            QByteArray sealedPayload;
-            const QByteArray signature =
-                Schannel::sign(client->security.schannelFlags, client->security.schannelKey,
-                               client->security.schannelSeq, false /* the server is not the
-                                                                    initiator */
-                               ,
-                               payload, client->security.privacy, &sealedPayload);
-            response.replace(payloadStart, payload.size(), sealedPayload);
-            appendVerifier(response, client->security, quint8(pad), signature);
-            ++client->security.schannelSeq;
+        // A reply goes out as a chain of response PDUs when it does not fit in
+        // one fragment (DCE 1.1 §12.6.3.2): each fragment carries a slice of
+        // the stub, every fragment is signed or sealed with its own sequence
+        // number, and the first and last flags mark the chain. frag_length is
+        // a 16-bit field, so a single PDU above 65,535 bytes wraps it and the
+        // client rejects the answer.
+        const int maxFragment = client->maxRecvFrag > 0
+            ? qMin<int>(client->maxRecvFrag, kMaxFrag) : kMaxFrag;
+        int chunkLimit = maxFragment - 24;
+        if (kerberosReply && tokenReply) {
+            // Sealed stubs are padded to a whole cipher block and carry a
+            // 60-byte CFX wrap token or a 28-byte MIC token.
+            const int tokenSize = client->security.privacy ? 60 : 28;
+            chunkLimit = ((maxFragment - 24 - 8 - tokenSize - 16) / 16) * 16;
         } else if (tokenReply) {
-            appendVerifier(response, client->security, quint8(pad), QByteArray(16, '\0'));
-            const int signatureOffset = response.size() - 16;
-            QByteArray signature;
-            putLe32(signature, 1);
-            signature.append(Ntlm::mac(client->security.keys.serverSigningKey,
-                                       client->security.sendSeq, response.left(signatureOffset)));
-            putLe32(signature, client->security.sendSeq);
-            response.replace(signatureOffset, 16, signature);
-            // Sign the plaintext, then cipher it in place: the receiver
-            // unseals first and verifies the same bytes we signed.
-            if (client->security.privacy)
-                response.replace(payloadStart, payload.size(),
-                                 client->security.sendSealer.apply(payload));
-            ++client->security.sendSeq;
-        } else {
-            patchFragLength(response);
+            // 8-byte sec_trailer, the signature, and room for the block
+            // padding Schannel may add to a sealed payload.
+            chunkLimit = ((maxFragment - 24 - 8 - signatureLength - 16) / 4) * 4;
         }
-        client->write(response);
+        if (chunkLimit < 16)
+            chunkLimit = 16;
+
+        const auto encodeFragment = [&](const QByteArray &chunk, bool firstFrag,
+                                        bool lastFrag) -> QByteArray {
+            const quint32 allocHint = quint32(replyStub.size());
+            QByteArray payload = chunk;
+            int pad = 0;
+            QByteArray kerberosToken;
+            if (kerberosReply && tokenReply) {
+                pad = (16 - (payload.size() % 16)) % 16;
+                payload.append(QByteArray(pad, '\0'));
+                if (client->security.privacy) {
+                    const Gss::DceMessage sealed =
+                        Gss::dceSeal(payload, client->security.gss.sendSeq,
+                                     client->security.gss.etype, client->security.gss.key);
+                    if (sealed.payload.size() != payload.size())
+                        return QByteArray();
+                    payload = sealed.payload;
+                    kerberosToken = sealed.verifier;
+                } else {
+                    kerberosToken = Gss::dceMic(payload, client->security.gss.sendSeq,
+                                                client->security.gss.etype,
+                                                client->security.gss.key);
+                }
+                if (kerberosToken.isEmpty())
+                    return QByteArray();
+                ++client->security.gss.sendSeq;
+            } else if (tokenReply) {
+                pad = (4 - (chunk.size() % 4)) % 4;
+                payload.append(QByteArray(pad, '\0'));
+            }
+
+            QByteArray response;
+            appendHeader(response, PduResponse, callId,
+                         quint16(kerberosReply ? kerberosToken.size()
+                                               : (tokenReply ? signatureLength : 0)));
+            response[3] = char((firstFrag ? 0x01 : 0x00) | (lastFrag ? 0x02 : 0x00));
+            putLe32(response, allocHint);
+            putLe16(response, contextId);
+            response.append(char(0)); // cancel_count
+            response.append(char(0)); // reserved
+            const int payloadStart = response.size();
+            response.append(payload);
+            if (kerberosReply) {
+                appendVerifier(response, client->security, quint8(pad), kerberosToken);
+            } else if (tokenReply && client->security.schannel) {
+                QByteArray sealedPayload;
+                const QByteArray signature = Schannel::sign(
+                    client->security.schannelFlags, client->security.schannelKey,
+                    client->security.schannelSeq, false /* the server is not the initiator */,
+                    payload, client->security.privacy, &sealedPayload);
+                response.replace(payloadStart, payload.size(), sealedPayload);
+                appendVerifier(response, client->security, quint8(pad), signature);
+                ++client->security.schannelSeq;
+            } else if (tokenReply) {
+                appendVerifier(response, client->security, quint8(pad), QByteArray(16, '\0'));
+                const int signatureOffset = response.size() - 16;
+                QByteArray signature;
+                putLe32(signature, 1);
+                signature.append(Ntlm::mac(client->security.keys.serverSigningKey,
+                                           client->security.sendSeq,
+                                           response.left(signatureOffset)));
+                putLe32(signature, client->security.sendSeq);
+                response.replace(signatureOffset, 16, signature);
+                // Sign the plaintext, then cipher it in place: the receiver
+                // unseals first and verifies the same bytes we signed.
+                if (client->security.privacy)
+                    response.replace(payloadStart, payload.size(),
+                                     client->security.sendSealer.apply(payload));
+                ++client->security.sendSeq;
+            } else {
+                patchFragLength(response);
+            }
+            return response;
+        };
+
+        const int total = replyStub.size();
+        int offset = 0;
+        bool firstFrag = true;
+        while (offset < total || firstFrag) {
+            const int take = qMin(total - offset, chunkLimit);
+            const bool lastFrag = offset + take >= total;
+            const QByteArray fragment =
+                encodeFragment(replyStub.mid(offset, take), firstFrag, lastFrag);
+            if (fragment.isEmpty()) {
+                if (client->canWrite())
+                    client->write(faultPdu(callId, FaultProtoError));
+                return;
+            }
+            client->write(fragment);
+            offset += take;
+            firstFrag = false;
+            if (lastFrag)
+                break;
+        }
         break;
     }
     case PduAuth3:
@@ -799,6 +838,8 @@ QByteArray RpcServer::handleBind(Client *client, const QByteArray &pdu, bool alt
     const quint32 callId = readLe32(pdu, 12);
     const quint16 maxXmit = readLe16(pdu, 16);
     const quint16 maxRecv = readLe16(pdu, 18);
+    if (maxRecv >= 256)
+        client->maxRecvFrag = qMin(maxRecv, kMaxFrag);
     const quint32 assocGroup = readLe32(pdu, 20);
     const int count = quint8(pdu.at(24));
     const Verifier verifier = splitVerifier(pdu);

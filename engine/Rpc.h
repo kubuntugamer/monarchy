@@ -222,6 +222,9 @@ private:
         void write(const QByteArray &data);
         QByteArray buffer;
         quint32 assocGroup = 0;
+        // The largest fragment the client said it can receive (bind's
+        // max_recv_frag), so a reply larger than that goes out split.
+        quint16 maxRecvFrag = 4280;
         QString peer;
 
         // NTLMSSP state for this connection.

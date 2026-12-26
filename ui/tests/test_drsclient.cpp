@@ -1290,6 +1290,119 @@ private slots:
         QVERIFY(peer.wait(5000));
     }
 
+    // A GetNCChanges reply larger than one fragment goes out as a chain of
+    // response PDUs, each sealed with its own sequence number, and the client
+    // joins them back into one stub. Before fragmentation the wrapped 16-bit
+    // frag_length made the client reject anything past 65,535 bytes.
+    void aSealedReplyLargerThanOneFragmentIsSplitAndReassembled()
+    {
+        LdapServer source;
+        source.addObject(domainObject());
+        const int many = 400;
+        for (int i = 0; i < many; ++i) {
+            DirectoryObject user;
+            user.id = QStringLiteral("CN=user%1,CN=Users,").arg(i) + kBaseDn;
+            user.name = QStringLiteral("user%1").arg(i);
+            user.type = QStringLiteral("User");
+            user.attributes.insert(QStringLiteral("sAMAccountName"),
+                                   QStringLiteral("user%1").arg(i));
+            user.attributes.insert(QStringLiteral("objectGUID"),
+                                   QStringLiteral("{00000000-0000-0000-0000-%1}")
+                                       .arg(i, 12, 10, QLatin1Char('0')));
+            user.attributes.insert(QStringLiteral("uSNChanged"),
+                                   QString::number(10 + i));
+            source.addObject(user);
+        }
+
+        SharedObjects shared;
+        shared.set(source.objects() + source.tombstones());
+        DrsServerThread peer([&shared]() { return shared.snapshot(); }, config(),
+                             passwordAuthenticator(kDomain, kAccount, kPassword));
+        peer.start();
+        peer.waitUntilListening();
+        QVERIFY(peer.port() != 0);
+
+        DrsClient client;
+        client.setPeer(QStringLiteral("127.0.0.1"), peer.port());
+        client.setCredentials(kDomain, kAccount, kPassword);
+        QString error;
+        QVERIFY2(client.connectToPeer(&error), qPrintable(error));
+        QVERIFY2(client.bindInterface(&error), qPrintable(error));
+        QVERIFY2(client.dsBind(&error), qPrintable(error));
+
+        int delivered = 0;
+        quint64 fromUsn = 0;
+        bool moreData = true;
+        int cycles = 0;
+        while (moreData && cycles < 10) {
+            QList<DirectoryObject> objects;
+            quint64 usnHigh = 0;
+            QVERIFY2(client.getNCChanges(kBaseDn, fromUsn, &objects, &usnHigh, &moreData,
+                                         &error),
+                     qPrintable(error));
+            delivered += objects.count();
+            fromUsn = usnHigh;
+            ++cycles;
+        }
+        QVERIFY(!moreData);
+        QCOMPARE(delivered, many + 1);
+
+        QVERIFY2(client.dsUnbind(&error), qPrintable(error));
+        client.close();
+        peer.quit();
+        QVERIFY(peer.wait(5000));
+    }
+
+    // cMaxBytes (max_ndr_size) bounds the reply the partner asked for: a
+    // request under a cap the whole domain does not fit gets a cut reply with
+    // fMoreData set, and asking again from its cursor delivers the rest.
+    void aReplyLargerThanTheByteCapIsCutToFit()
+    {
+        QList<DirectoryObject> many{domainObject()};
+        const int total = 60;
+        for (int i = 0; i < total; ++i) {
+            DirectoryObject user;
+            user.id = QStringLiteral("CN=user%1,CN=Users,").arg(i) + kBaseDn;
+            user.name = QStringLiteral("user%1").arg(i);
+            user.type = QStringLiteral("User");
+            user.attributes.insert(QStringLiteral("sAMAccountName"),
+                                   QStringLiteral("user%1").arg(i));
+            user.attributes.insert(QStringLiteral("uSNChanged"), QString::number(10 + i));
+            many.append(user);
+        }
+
+        DrsServer server;
+        server.setConfig(config());
+        server.setObjectProvider([&many]() { return many; });
+
+        QByteArray handle;
+        quint32 werr = 1;
+        QVERIFY(DrsWire::parseDsBindReply(server.handleCall(0, DrsWire::dsBindRequest()),
+                                          &handle, &werr));
+        const quint32 cap = 4000;
+        int delivered = 0;
+        quint64 fromUsn = 0;
+        bool moreData = true;
+        int cycles = 0;
+        while (moreData && cycles < 40) {
+            const QByteArray reply = server.handleCall(
+                3, DrsWire::getNCChangesRequest(handle, kBaseDn, fromUsn, 1000, cap));
+            QVERIFY(reply.size() <= int(cap));
+            QList<DirectoryObject> objects;
+            quint64 usnHigh = 0;
+            QVERIFY(DrsWire::parseGetNCChangesReply(reply, &objects, &usnHigh, &moreData,
+                                                    &werr));
+            QCOMPARE(werr, quint32(0));
+            QVERIFY(!objects.isEmpty());
+            delivered += objects.count();
+            QVERIFY(usnHigh > fromUsn);
+            fromUsn = usnHigh;
+            ++cycles;
+        }
+        QVERIFY(!moreData);
+        QCOMPARE(delivered, total + 1);
+    }
+
     // A host without a port is enough: the endpoint mapper names the DRSUAPI
     // port, and the session then runs exactly as it does with a known port.
     void aDynamicPeerPortIsFoundThroughTheEndpointMapper()

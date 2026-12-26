@@ -1272,7 +1272,7 @@ bool parseDsBindReply(const QByteArray &stub, QByteArray *handle, quint32 *werr)
 }
 
 QByteArray getNCChangesRequest(const QByteArray &handle, const QString &ncDn,
-                               quint64 fromUsn, quint32 maxObjects)
+                               quint64 fromUsn, quint32 maxObjects, quint32 maxBytes)
 {
     QByteArray stub = handle.left(kHandleSize);
     if (stub.size() < kHandleSize)
@@ -1290,7 +1290,7 @@ QByteArray getNCChangesRequest(const QByteArray &handle, const QString &ncDn,
     putLe32(stub, 0); // pUpToDateVecDest: none
     putLe32(stub, 0); // ulFlags
     putLe32(stub, maxObjects);
-    putLe32(stub, 0); // cMaxBytes: no byte cap
+    putLe32(stub, maxBytes); // cMaxBytes: 0 is no byte cap
     putLe32(stub, 0); // ulExtendedOp: a plain pull cycle
     padTo8(stub);
     putLe64(stub, 0); // liFsmoInfo

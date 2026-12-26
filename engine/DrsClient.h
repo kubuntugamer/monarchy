@@ -55,7 +55,7 @@ bool fetchRootDseNamingContexts(const QString &host, quint16 port, const QString
 // the whole naming context under `ncDn`. Only the object half of a cycle is
 // requested (no extended operation), which is what a pull replication uses.
 QByteArray getNCChangesRequest(const QByteArray &handle, const QString &ncDn,
-                               quint64 fromUsn, quint32 maxObjects);
+                               quint64 fromUsn, quint32 maxObjects, quint32 maxBytes = 0);
 
 // One linked value from a reply's rgValues: a membership edge that is not in
 // any object's attribute block. A stock DC sends `member` this way — the value
