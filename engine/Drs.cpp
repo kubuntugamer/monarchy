@@ -36,8 +36,9 @@ constexpr quint32 kDrsUpdateAll = kDrsUpdateFlags | kDrsUpdateAddress | kDrsUpda
 constexpr quint32 kExtRetNone = 0x00000000u;
 constexpr quint32 kExtRetSuccess = 0x00000001u;
 constexpr quint32 kExopReplObj = 0x00000006u; // EXOP_REPL_OBJ
-// PrefixTableSrc.PrefixCount: 41 entries, the prefix map prefixEntries() serves.
-constexpr quint32 kPrefixEntryCount = 0x00000029u;
+// PrefixTableSrc.PrefixCount: 42 entries, the prefix map prefixEntries() serves
+// (41 OID prefixes plus the trailing schemaInfo blob).
+constexpr quint32 kPrefixEntryCount = 0x0000002Au;
 // cMaxObjects when a partner asks for no limit: the cycle is cut here instead.
 constexpr quint32 kDefaultBatchCap = 1000u;
 
@@ -787,8 +788,9 @@ Node uptodatenessV1Node(const QUuid &invocationId, quint64 usn)
     return vector;
 }
 
-// The prefix map a stock DC publishes on its schema container: 41 entries, not
-// the 19 MS-DRSR 5.12.2 makes mandatory. Entry id is the ATTID high word; the
+// The prefix map a stock DC publishes on its schema container: 41 attribute
+// prefixes plus the trailing schemaInfo entry, not the 19 MS-DRSR 5.12.2 makes
+// mandatory. Entry id is the ATTID high word; the
 // bytes are the partial binary OID of the prefix OID. The extra entries are
 // what ids like 0x0023000A (msDFSR-ReplicationGroupType) and 0x00150003 (mail)
 // reduce through; without them those attributes arrive unnamed. Measured from
@@ -845,11 +847,28 @@ const PrefixEntry kPrefixEntries[] = {
 };
 } // namespace
 
+// The map's last entry is not an OID prefix: MS-DRSR's PrefixTableSrc ends with
+// id 0 carrying the 21-byte schemaInfo blob (librpc/idl/drsblobs.idl
+// schemaInfoBlob: marker 0xFF, a big-endian revision, the invocation GUID).
+// Samba's prefix-map check requires it on every GetNCChanges reply
+// (source4/dsdb/schema/schema_prefixmap.c). A source whose schema container has
+// no schemaInfo attribute reports what Samba itself uses in that state
+// (schema_init.c dsdb_schema_info_blob_new): revision 0, zero GUID.
+QByteArray schemaInfoBlob()
+{
+    QByteArray blob;
+    blob.append(char(0xFF));
+    blob.append(4, '\0');  // revision 0, big-endian
+    blob.append(16, '\0'); // invocation GUID, zero
+    return blob;
+}
+
 QList<QPair<quint32, QByteArray>> prefixEntries()
 {
     QList<QPair<quint32, QByteArray>> list;
     for (const PrefixEntry &entry : kPrefixEntries)
         list.append(qMakePair(entry.id, berOid(QString::fromLatin1(entry.prefix))));
+    list.append(qMakePair(quint32(0u), schemaInfoBlob()));
     return list;
 }
 

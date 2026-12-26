@@ -1344,7 +1344,7 @@ private slots:
         // The prefix table, then the OID bodies, before the chain begins.
         quint32 prefixCount = 0;
         QVERIFY(reader.u32(&prefixCount));
-        QCOMPARE(prefixCount, quint32(41));
+        QCOMPARE(prefixCount, quint32(42));
         QVector<quint32> lengths;
         for (quint32 i = 0; i < prefixCount; ++i) {
             quint32 ndx = 0, length = 0, elementsRef = 0;
@@ -1422,7 +1422,7 @@ private slots:
         QCOMPARE(readLe64(reply, 56), quint64(0));
         QCOMPARE(readLe64(reply, 64), quint64(0));
         QVERIFY(readLe32(reply, 96) != 0);        // pUpToDateVecSrc referent
-        QCOMPARE(readLe32(reply, 100), quint32(41)); // PrefixTableSrc.PrefixCount
+        QCOMPARE(readLe32(reply, 100), quint32(42)); // PrefixTableSrc.PrefixCount
         QVERIFY(readLe32(reply, 104) != 0);        // pPrefixEntry referent
         QCOMPARE(readLe32(reply, 108), quint32(0)); // ulExtendedRet: no extended op
         QCOMPARE(readLe32(reply, 112), quint32(2)); // cNumObjects
@@ -1457,15 +1457,15 @@ private slots:
         QVERIFY(reader.u64(&lastSync));
         QVERIFY(usnHigh > 0);
 
-        // The prefix table: 41 interleaved entries, then the OID bodies. The
+        // The prefix table: 42 interleaved entries, then the OID bodies. The
         // map a stock DC publishes carries the nine ids between 0x0B and 0x12
         // (an OID that continues past a mandatory prefix) and 0x1B..0x28, which
         // is what makes ids like 0x0023000A and 0x00150003 reduce at all.
         quint32 prefixCount = 0;
         QVERIFY(reader.u32(&prefixCount));
-        QCOMPARE(prefixCount, quint32(41));
+        QCOMPARE(prefixCount, quint32(42));
         QVector<quint32> lengths;
-        static const quint32 kExpectedNdx[41] = {
+        static const quint32 kExpectedNdx[42] = {
             0x00000000u, 0x00000001u, 0x00000002u, 0x00000003u, 0x00000004u,
             0x00000005u, 0x00000006u, 0x00000007u, 0x00000008u, 0x00000009u,
             0x0000000au, 0x0000000bu, 0x0000000cu, 0x0000000du, 0x0000000eu,
@@ -1474,8 +1474,8 @@ private slots:
             0x00000019u, 0x0000001au, 0x0000001bu, 0x0000001cu, 0x0000001du,
             0x0000001eu, 0x0000001fu, 0x00000020u, 0x00000021u, 0x00000022u,
             0x00000023u, 0x00000024u, 0x00000025u, 0x00000026u, 0x00000027u,
-            0x00000028u };
-        for (int i = 0; i < 41; ++i) {
+            0x00000028u, 0x00000000u };
+        for (int i = 0; i < 42; ++i) {
             quint32 ndx = 0, length = 0, elementsRef = 0;
             QVERIFY(reader.u32(&ndx));
             QVERIFY(reader.u32(&length));
@@ -1484,14 +1484,21 @@ private slots:
             QVERIFY(elementsRef != 0);
             lengths.append(length);
         }
+        QByteArray lastOid;
         for (quint32 length : lengths) {
             quint32 maxCount = 0;
             QVERIFY(reader.u32(&maxCount));
             QCOMPARE(maxCount, length);
             QByteArray oid;
             QVERIFY(reader.bytes(int(length), &oid));
+            lastOid = oid;
         }
         QCOMPARE(lengths.at(0), quint32(Drs::partialBinaryOid("2.5.4").size()));
+        // The trailing entry is the schemaInfo blob: 21 bytes, marker 0xFF,
+        // revision 0 and the zero GUID (the state of a schema with no
+        // schemaInfo attribute, which is what this DC's schema container is).
+        QCOMPARE(lengths.last(), quint32(21));
+        QCOMPARE(lastOid, QByteArray(1, '\xFF') + QByteArray(20, '\0'));
 
         // The chain: every object, deep element first, with its attributes.
         QList<ChainEntry> entries;
