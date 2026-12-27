@@ -1406,11 +1406,11 @@ private slots:
                 tomb = &entry;
         }
         QVERIFY(tomb != nullptr);
-        // isDeleted: 1.2.840.113556.1.2.48, BOOLEAN, one byte, TRUE. The id
-        // this used to be pinned to, 1.2.840.113556.1.4.3, is
-        // replPropertyMetaData on a stock DC, so a partner read the flag as
-        // somebody else's attribute.
-        QCOMPARE(tomb->firstValue.value(0x00020030u), QByteArray(1, '\x01'));
+        // isDeleted: 1.2.840.113556.1.2.48, BOOLEAN, four bytes little-endian,
+        // TRUE. Samba's BOOLEAN reader requires length 4. The id this used to
+        // be pinned to, 1.2.840.113556.1.4.3, is replPropertyMetaData on a
+        // stock DC, so a partner read the flag as somebody else's attribute.
+        QCOMPARE(tomb->firstValue.value(0x00020030u), QByteArray::fromHex("01000000"));
         QVERIFY(!tomb->firstValue.contains(0x00090003u));
         // whenChanged: FILETIME, eight bytes, so a partner can ageing it.
         QCOMPARE(tomb->firstValue.value(0x00020003u).size(), 8);
@@ -1441,9 +1441,16 @@ private slots:
 
     void getNCChangesServesTheObjectChain()
     {
+        // The account carries a BOOLEAN attribute: Samba's reader needs four
+        // bytes little-endian (schema_syntax.c dsdb_syntax_BOOL_drsuapi_to_ldb:
+        // length must be 4), and a one-byte 01 failed box B's kadmin
+        // conversion (8111815201).
+        QList<DirectoryObject> objects = fixture();
+        objects[1].attributes.insert(QStringLiteral("showInAdvancedViewOnly"),
+                                     QStringLiteral("TRUE"));
         DrsServer server;
         server.setConfig(config());
-        server.setObjectProvider([this]() { return fixture(); });
+        server.setObjectProvider([objects]() { return objects; });
 
         const QByteArray bindReply = server.handleCall(0, bindRequest());
         const QByteArray handle = bindReply.mid(64, 20);
@@ -1575,8 +1582,8 @@ private slots:
                      + packed(0x00000003u) + packed(0x00090002u)
                      + packed(0x00020001u));
 
-        // The account: ten attributes in the served order, with their values.
-        QCOMPARE(user->attrCount, quint32(10));
+        // The account: eleven attributes in the served order, with their values.
+        QCOMPARE(user->attrCount, quint32(11));
         QCOMPARE(user->attidsPacked,
                  packed(0x000900DDu) // sAMAccountName
                      + packed(0x00090092u) // objectSid
@@ -1587,7 +1594,9 @@ private slots:
                      + packed(0x00000000u) // objectClass
                      + packed(0x00000003u) // cn
                      + packed(0x00090002u) // objectGuid
-                     + packed(0x00020001u)); // instanceType
+                     + packed(0x00020001u) // instanceType
+                     + packed(0x000200A9u)); // showInAdvancedViewOnly
+        QCOMPARE(user->firstValue.value(0x000200A9u), QByteArray::fromHex("01000000"));
         QCOMPARE(user->firstValue.value(0x000900DDu),
                  Ndr::utf16le(QStringLiteral("Administrator")));
         QCOMPARE(user->firstValue.value(0x00090092u),

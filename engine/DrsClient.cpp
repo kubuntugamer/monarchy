@@ -687,9 +687,9 @@ QString valueText(quint32 attid, const QByteArray &bytes)
     }
 
     switch (Drs::attributeSyntaxForId(attid)) {
-    case 1: // BOOLEAN: one byte
-        return (!bytes.isEmpty() && bytes.at(0) != '\0') ? QStringLiteral("TRUE")
-                                                         : QStringLiteral("FALSE");
+    case 1: // BOOLEAN: four bytes little-endian, a stock DC's form
+        return (bytes.size() == 4 && readLe32(bytes, 0) != 0) ? QStringLiteral("TRUE")
+                                                              : QStringLiteral("FALSE");
     case 2:  // INTEGER: four bytes
     case 10: // ENUMERATED
         return bytes.size() == 4 ? QString::number(readLe32(bytes, 0)) : QString();

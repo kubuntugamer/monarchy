@@ -894,10 +894,10 @@ private slots:
         appendU32(stub, 0x00020080u); // pAVal
 
         appendU32(stub, 1);           // ATTRVAL_ARRAY.max_count
-        appendU32(stub, 1);           // the flag is one byte
+        appendU32(stub, 4);           // the flag is four bytes little-endian
         appendU32(stub, 0x00020064u); // pVal
-        appendU32(stub, 1);           // PBYTE_ARRAY.max_count
-        stub.append('\x01');
+        appendU32(stub, 4);           // PBYTE_ARRAY.max_count
+        stub.append(QByteArray::fromHex("01000000"));
         while (stub.size() % 4 != 0)
             stub.append('\0');
         appendU32(stub, 1);           // the second array

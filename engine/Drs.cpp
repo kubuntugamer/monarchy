@@ -388,12 +388,19 @@ QList<QByteArray> encodeAttributeValues(quint32 attid, const QString &text)
         if (part.isEmpty())
             continue;
         switch (syntax) {
-        case 1: // BOOLEAN
-            out.append(QByteArray(1, part.compare(QLatin1String("TRUE"),
-                                                 Qt::CaseInsensitive) == 0
-                                     ? '\x01'
-                                     : '\0'));
+        case 1: // BOOLEAN: four bytes little-endian, 1 or 0. Samba's
+               // dsdb_syntax_BOOL_drsuapi_to_ldb refuses any blob whose length
+               // is not 4 (WERR_FOOBAR = WERR_GEN_FAILURE), and its writer
+               // sends SIVAL 0x00000001 / 0x00000000 (schema_syntax.c). A
+               // one-byte 01 failed the kadmin conversion on box B (8111815201).
+        {
+            QByteArray bytes;
+            putLe32(bytes, part.compare(QLatin1String("TRUE"), Qt::CaseInsensitive) == 0
+                               ? 1u
+                               : 0u);
+            out.append(bytes);
             break;
+        }
         case 2:  // INTEGER
         case 10: // ENUMERATED
         {
@@ -616,7 +623,7 @@ QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
     // stripped everything else a normal object serves.
     if (object.attributes.value(QStringLiteral("isDeleted"))
             .compare(QLatin1String("TRUE"), Qt::CaseInsensitive) == 0)
-        add(kAttidIsDeleted, {QByteArray(1, '\x01')}); // BOOLEAN syntax: one byte
+        add(kAttidIsDeleted, {QByteArray::fromHex("01000000")}); // BOOLEAN: four bytes
     const QDateTime changed =
         QDateTime::fromString(object.attributes.value(QStringLiteral("whenChanged")),
                               Qt::ISODate);
