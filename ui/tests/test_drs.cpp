@@ -1602,8 +1602,26 @@ private slots:
         QCOMPARE(user->values.value(0x00000000u).value(1), packed(0x00010007u));
         QCOMPARE(user->values.value(0x00000000u).value(2), packed(0x00010006u));
         QCOMPARE(user->values.value(0x00000000u).value(3), packed(0x00010000u));
-        QCOMPARE(user->firstValue.value(0x00000031u),
-                 Ndr::utf16le(user->dn));
+        // distinguishedName is a DN-syntax value: a
+        // drsuapi_DsReplicaObjectIdentifier3, not a bare UTF-16 string. Samba's
+        // dsdb_syntax_one_DN_drsuapi_to_ldb pulls that NDR struct; a bare
+        // string made it read the DN characters as __ndr_size_dn (Box B
+        // 8111360917: Pull bytes 13107430, WERR_INSUFFICIENT_BUFFER). A stock
+        // DC leaves the GUID and SID zero for distinguishedName, so the blob
+        // is: total length, SidLen 0, 16 zero GUID octets, 28 zero SID octets,
+        // character count, then UTF-16 with terminator.
+        {
+            const QByteArray dnChars = Ndr::utf16le(user->dn + QChar(u'\0'));
+            QByteArray expectedDn;
+            appendLe32(expectedDn, quint32(4 + 4 + 16 + 28 + 4 + dnChars.size()));
+            appendLe32(expectedDn, 0u);
+            expectedDn.append(QByteArray(16 + 28, '\0'));
+            appendLe32(expectedDn, quint32(user->dn.size()));
+            expectedDn.append(dnChars);
+            const QByteArray servedDn = user->firstValue.value(0x00000031u);
+            QCOMPARE(servedDn.size(), 56 + dnChars.size());
+            QCOMPARE(servedDn, expectedDn);
+        }
         QCOMPARE(user->firstValue.value(0x00090001u),
                  Ndr::utf16le(QStringLiteral("Administrator")));
         QCOMPARE(user->firstValue.value(0x00020001u), packed(4));

@@ -584,7 +584,14 @@ QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
     const int slash = object.id.indexOf(QLatin1Char('='));
     add(kAttidName, {Ndr::utf16le(object.id.mid(slash + 1,
                                                  object.id.indexOf(QLatin1Char(','), slash) - slash - 1))});
-    add(kAttidDistinguishedName, {Ndr::utf16le(object.id)});
+    // distinguishedName is a DN-syntax value: a drsuapi_DsReplicaObjectIdentifier3
+    // (total length, SidLen, GUID, 28-byte SID slot, character count, UTF-16
+    // with terminator), never a bare UTF-16 string. Samba's DN reader pulls
+    // that struct and read the DN's first characters as __ndr_size_dn when it
+    // got a bare string (Box B 8111360917: Pull bytes 13107430,
+    // WERR_INSUFFICIENT_BUFFER). A stock DC leaves the GUID and SID zero for
+    // this attribute (extended_dn_store ignores distinguishedName values).
+    add(kAttidDistinguishedName, {attributeDsNameBytes(object.id, QUuid())});
     if (!object.attributes.value(QStringLiteral("description")).isEmpty())
         add(kAttidDescription,
             {Ndr::utf16le(object.attributes.value(QStringLiteral("description")))});
