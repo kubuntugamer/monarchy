@@ -1521,16 +1521,27 @@ private slots:
             QVERIFY(elementsRef != 0);
             lengths.append(length);
         }
-        QByteArray lastOid;
+        QVector<QByteArray> oids;
         for (quint32 length : lengths) {
             quint32 maxCount = 0;
             QVERIFY(reader.u32(&maxCount));
             QCOMPARE(maxCount, length);
             QByteArray oid;
             QVERIFY(reader.bytes(int(length), &oid));
-            lastOid = oid;
+            oids.append(oid);
         }
-        QCOMPARE(lengths.at(0), quint32(Drs::partialBinaryOid("2.5.4").size()));
+        const QByteArray lastOid = oids.last();
+        // Every prefix carries its full DER OID, last arc included, the bytes a
+        // stock Samba DC serves (source4/torture/drs/unit/prefixmap_tests.c and
+        // ber_write_OID_String): id 0x00 2.5.4, id 0x09 1.2.840.113556.1.4,
+        // id 0x0B 1.2.840.113556.1.4.260, id 0x13, id 0x17, id 0x28.
+        QCOMPARE(oids.at(0), QByteArray::fromHex("5504"));
+        QCOMPARE(oids.at(9), QByteArray::fromHex("2a864886f7140104"));
+        QCOMPARE(oids.at(11), QByteArray::fromHex("2a864886f71401048204"));
+        QCOMPARE(oids.at(19), QByteArray::fromHex("0992268993f22c64"));
+        QCOMPARE(oids.at(20), QByteArray::fromHex("6086480186f84203"));
+        QCOMPARE(oids.at(23), QByteArray::fromHex("2a864886f7140105b658"));
+        QCOMPARE(oids.at(40), QByteArray::fromHex("2b06010401b77d0402"));
         // The trailing entry is the schemaInfo blob: 21 bytes, marker 0xFF,
         // revision 0 and the zero GUID (the state of a schema with no
         // schemaInfo attribute, which is what this DC's schema container is).

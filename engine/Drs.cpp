@@ -108,9 +108,12 @@ QUuid objectWireGuid(const DirectoryObject &object)
     return stored.isNull() ? objectGuidFor(object.id) : stored;
 }
 
-// The whole OID in DER (ITU-T X.690), minus the last sub-identifier's bytes:
-// the prefix table entry stops one arc short (MS-DRSR 5.12.2) and the ATTID
-// low word supplies the final sub-identifier (OidFromAttid appends it).
+// The whole OID in DER (ITU-T X.690), every arc encoded, as Samba's
+// ber_write_OID_String writes it. A prefix-table entry keeps all of its arcs;
+// the ATTID low word is one further sub-identifier appended to the prefix
+// (MS-DRSR 5.12.2, dsdb_schema_pfm_oid_from_attid). Dropping the last arc here
+// made id 0x09 decode as 1.2.840.113556.1 instead of 1.2.840.113556.1.4, so a
+// Samba DRS client could not map sAMAccountName (0x000900DD).
 QByteArray berOid(const QString &oidText)
 {
     QList<quint64> arcs;
@@ -126,9 +129,9 @@ QByteArray berOid(const QString &oidText)
         return QByteArray();
 
     QByteArray out;
-    out.append(char((arcs[0] * 40 + arcs[1]) & 0x7f));
-    // Everything between the root pair and the final sub-identifier.
-    for (int i = 2; i < arcs.count() - 1; ++i) {
+    out.append(char(arcs[0] * 40 + arcs[1]));
+    // Every sub-identifier after the root pair, the last one included.
+    for (int i = 2; i < arcs.count(); ++i) {
         quint64 value = arcs[i];
         QByteArray encoded;
         while (value > 0) {
@@ -850,7 +853,7 @@ Node uptodatenessV1Node(const QUuid &invocationId, quint64 usn)
 // The prefix map a stock DC publishes on its schema container: 41 attribute
 // prefixes plus the trailing schemaInfo entry, not the 19 MS-DRSR 5.12.2 makes
 // mandatory. Entry id is the ATTID high word; the
-// bytes are the partial binary OID of the prefix OID. The extra entries are
+// bytes are the DER OID of the prefix OID, all arcs included. The extra entries are
 // what ids like 0x0023000A (msDFSR-ReplicationGroupType) and 0x00150003 (mail)
 // reduce through; without them those attributes arrive unnamed. Measured from
 // the schema container's prefixMap blob (BDSD, version 0, count, 12-byte
