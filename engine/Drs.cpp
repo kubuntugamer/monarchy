@@ -169,7 +169,6 @@ constexpr quint32 kAttidUserPrincipalName = 0x00090290u;  // 1.2.840.113556.1.4.
 // partner the value belonged to replPropertyMetaData, which is not what it
 // read back as, and the partner's tombstone was not a tombstone.
 constexpr quint32 kAttidIsDeleted = 0x00020030u;
-constexpr quint32 kAttidWhenChanged = 0x00020003u;        // 1.2.840.113556.1.2.3
 constexpr quint32 kAttidReply = kAttidSamAccountName;     // placeholder, unused
 
 
@@ -504,7 +503,8 @@ QList<QPair<quint32, QList<QByteArray>>> addEntryAttributesBytes(const Directory
 
     // Everything else: the text the store keeps, encoded the way its syntax
     // says. Attributes with no syntax here, and the ones this store derives
-    // rather than holds (name, distinguishedName, whenChanged), stay out.
+    // rather than holds (name, distinguishedName, objectGUID, whenChanged),
+    // stay out.
     static const QStringList kCarried = {QStringLiteral("cn"), QStringLiteral("dNSHostName"),
                                          QStringLiteral("options"),
                                          QStringLiteral("hasMasterNCs")};
@@ -624,14 +624,13 @@ QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
     if (object.attributes.value(QStringLiteral("isDeleted"))
             .compare(QLatin1String("TRUE"), Qt::CaseInsensitive) == 0)
         add(kAttidIsDeleted, {QByteArray::fromHex("01000000")}); // BOOLEAN: four bytes
-    const QDateTime changed =
-        QDateTime::fromString(object.attributes.value(QStringLiteral("whenChanged")),
-                              Qt::ISODate);
-    if (changed.isValid()) {
-        QByteArray drsTime; // seconds since 1601-01-01, the unit a stock DC uses
-        putLe64(drsTime, quint64(changed.toSecsSinceEpoch() + 11644473600LL));
-        add(kAttidWhenChanged, {drsTime});
-    }
+    // whenChanged and objectGUID are deliberately not attributes here: a
+    // stock DC does not send them (they are not in replPropertyMetaData), and
+    // Samba's replmd_replicated_apply_add adds both to the converted message
+    // itself — whenChanged from the meta data time, objectGUID from the pName
+    // GUID — so a second value fails the single-valued check with
+    // "specified more than once" (Box B 8134275543). whenChanged travels in
+    // pMetaDataExt and objectGUID in the DSNAME.
     // objectClass is the one replicated attribute whose values are not strings:
     // each is a drsuapi_DsObjectClassId, four bytes little-endian. A stock DC
     // writes the chain most specific first, so a user arrives as user,
@@ -649,9 +648,6 @@ QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
     }
     add(kAttidObjectClass, objectClasses);
     add(kAttidCn, {Ndr::utf16le(object.name)});
-    const QUuid storedGuid =
-        QUuid(object.attributes.value(QStringLiteral("objectGUID")));
-    add(kAttidObjectGuid, {guidBytes(storedGuid.isNull() ? guid : storedGuid)});
     add(kAttidInstanceType,
         {QByteArray::fromHex("04000000")}); // placeholder: instanceType = 4
 

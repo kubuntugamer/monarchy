@@ -275,17 +275,19 @@ struct ChainEntry {
     quint64 metaChangeTime = 0;
     QByteArray metaInvocation;
     quint64 metaUsn = 0;
+    QByteArray guid;       // ENTINF.pName identifier GUID
     QByteArray parentGuid; // pParentGuid body, empty on the NC head
 };
 
-bool walkDsName(Ndr::Reader *reader, QString *dn)
+bool walkDsName(Ndr::Reader *reader, QString *dn, QByteArray *guid = nullptr)
 {
     quint32 count = 0;
     quint32 structLen = 0;
     quint32 sidLen = 0;
     quint32 nameLen = 0;
+    QByteArray idGuid;
     if (!reader->u32(&count) || !reader->u32(&structLen) || !reader->u32(&sidLen)
-        || !reader->skip(16) || !reader->skip(28) || !reader->u32(&nameLen))
+        || !reader->bytes(16, &idGuid) || !reader->skip(28) || !reader->u32(&nameLen))
         return false;
     if (count > 4096)
         return false;
@@ -297,6 +299,8 @@ bool walkDsName(Ndr::Reader *reader, QString *dn)
                              int(count));
     if (dn->endsWith(QChar(u'\0')))
         dn->chop(1);
+    if (guid)
+        *guid = idGuid;
     return true;
 }
 
@@ -371,7 +375,7 @@ bool walkChain(Ndr::Reader *reader, QList<ChainEntry> *entries)
         return false;
 
     ChainEntry entry;
-    if (!walkDsName(reader, &entry.dn))
+    if (!walkDsName(reader, &entry.dn, &entry.guid))
         return false;
     entry.attrCount = attrCount;
     if (attrCount != 0 && !walkAttrBlock(reader, attrCount, &entry))
@@ -1413,12 +1417,18 @@ private slots:
         // stock DC, so a partner read the flag as somebody else's attribute.
         QCOMPARE(tomb->firstValue.value(0x00020030u), QByteArray::fromHex("01000000"));
         QVERIFY(!tomb->firstValue.contains(0x00090003u));
-        // whenChanged: FILETIME, eight bytes, so a partner can ageing it.
-        QCOMPARE(tomb->firstValue.value(0x00020003u).size(), 8);
-        // The stripped account attributes stay stripped, the GUID survives.
+        // whenChanged and objectGUID are not attributes on the wire: Samba's
+        // replmd_replicated_apply_add adds both itself (objectGUID from the
+        // pName GUID, whenChanged from the meta data time), and a second value
+        // fails its single-valued check (Box B 8134275543). whenChanged
+        // travels in pMetaDataExt, objectGUID in pName — which still carries
+        // the tombstone's own GUID.
+        QVERIFY(!tomb->firstValue.contains(0x00020003u)); // whenChanged
+        QVERIFY(!tomb->firstValue.contains(0x00090002u)); // objectGUID
+        QCOMPARE(tomb->guid, QByteArray::fromHex("5bad8f0fcbd99f46a16570867728950e"));
+        // The stripped account attributes stay stripped.
         QVERIFY(!tomb->firstValue.contains(0x000900DDu)); // sAMAccountName
         QVERIFY(!tomb->firstValue.contains(0x0000000Du)); // description
-        QVERIFY(tomb->firstValue.contains(0x00090002u));  // objectGUID
     }
 
     void drsBindAdvertisesTheReplyShapes()
@@ -1449,6 +1459,11 @@ private slots:
         QList<DirectoryObject> objects = fixture();
         objects[1].attributes.insert(QStringLiteral("showInAdvancedViewOnly"),
                                      QStringLiteral("TRUE"));
+        // The account's objectGUID travels in pName, not in the attribute
+        // list: Samba adds objectGUID itself during the apply and rejects a
+        // second value (Box B 8134275543).
+        objects[1].attributes.insert(QStringLiteral("objectGUID"),
+                                     QStringLiteral("{0f8fad5b-d9cb-469f-a165-70867728950e}"));
         // The parent container exists in the store with its own objectGUID.
         // pParentGuid must carry that GUID, not a hash of the parent DN: Samba
         // looks the parent up by GUID on the destination and fails the commit
@@ -1598,16 +1613,15 @@ private slots:
         QCOMPARE(user->parentGuid,
                  QByteArray::fromHex("a75266c1e20bce4283e13cd3484148fb"));
 
-        // The domain NC head serves name, DN, objectClass, cn, objectGuid and
-        // instanceType — six attributes, in that order.
-        QCOMPARE(domain->attrCount, quint32(6));
+        // The domain NC head serves name, DN, objectClass, cn and instanceType —
+        // five attributes, in that order. objectGUID is not one of them.
+        QCOMPARE(domain->attrCount, quint32(5));
         QCOMPARE(domain->attidsPacked,
                  packed(0x00090001u) + packed(0x00000031u) + packed(0x00000000u)
-                     + packed(0x00000003u) + packed(0x00090002u)
-                     + packed(0x00020001u));
+                     + packed(0x00000003u) + packed(0x00020001u));
 
-        // The account: eleven attributes in the served order, with their values.
-        QCOMPARE(user->attrCount, quint32(11));
+        // The account: ten attributes in the served order, with their values.
+        QCOMPARE(user->attrCount, quint32(10));
         QCOMPARE(user->attidsPacked,
                  packed(0x000900DDu) // sAMAccountName
                      + packed(0x00090092u) // objectSid
@@ -1617,7 +1631,6 @@ private slots:
                      + packed(0x00090008u) // userAccountControl
                      + packed(0x00000000u) // objectClass
                      + packed(0x00000003u) // cn
-                     + packed(0x00090002u) // objectGuid
                      + packed(0x00020001u) // instanceType
                      + packed(0x000200A9u)); // showInAdvancedViewOnly
         QCOMPARE(user->firstValue.value(0x000200A9u), QByteArray::fromHex("01000000"));
@@ -1658,7 +1671,9 @@ private slots:
         QCOMPARE(user->firstValue.value(0x00090001u),
                  Ndr::utf16le(QStringLiteral("Administrator")));
         QCOMPARE(user->firstValue.value(0x00020001u), packed(4));
-        QCOMPARE(user->firstValue.value(0x00090002u).size(), 16);
+        // The account's identity is on the wire once, in pName's GUID.
+        QVERIFY(!user->firstValue.contains(0x00090002u));
+        QCOMPARE(user->guid, QByteArray::fromHex("5bad8f0fcbd99f46a16570867728950e"));
     }
 
     // Samba's object conversion refuses an object whose attribute block is not

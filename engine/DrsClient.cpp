@@ -793,8 +793,7 @@ DirectoryObject toDirectoryObject(const ChainEntry &entry, QSet<quint32> *unname
     // client used to skip it: every pulled object was re-identified from its
     // DN, so the same account had one identity on each DC.
     if (!entry.guid.isNull())
-        object.attributes.insert(QStringLiteral("objectGUID"),
-                                 entry.guid.toString(QUuid::WithoutBraces));
+        object.attributes.insert(QStringLiteral("objectGUID"), entry.guid.toString());
     if (!entry.whenChanged.isEmpty())
         object.attributes.insert(QStringLiteral("whenChanged"), entry.whenChanged);
 
