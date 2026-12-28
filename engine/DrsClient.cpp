@@ -728,6 +728,14 @@ QString valueText(quint32 attid, const QByteArray &bytes)
     }
     case 4:  // octet string with no better form: hex, not a misread string
         return QString::fromLatin1(bytes.toHex());
+    case 66: // security descriptor: raw UTF-16 code units, binary. A trailing
+             // 0x0000 code unit is data, not a terminator: a SID whose last
+             // sub-authority has a zero high half ends in one, and fromUtf16's
+             // chop cut two bytes off every pulled descriptor, so Samba's
+             // ndr_pull_security_descriptor failed on the parent's SD at commit
+             // prepare (Box B 8135475564).
+        return QString::fromUtf16(reinterpret_cast<const char16_t *>(bytes.constData()),
+                                  bytes.size() / 2);
     default:
         return fromUtf16(bytes);
     }

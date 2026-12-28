@@ -1506,6 +1506,47 @@ private slots:
         QCOMPARE(chain, QStringLiteral("top;person;organizationalPerson;user"));
     }
 
+    // A pulled nTSecurityDescriptor is a binary blob kept as raw UTF-16 code
+    // units. Its last code unit can be 0x0000 (a SID whose final sub-authority
+    // has a zero high half), and that code unit is data: chopping it cut two
+    // bytes off every pulled descriptor, so the parent's SD failed NDR unpack
+    // at commit prepare (Box B 8135475564).
+    void aPulledSecurityDescriptorKeepsItsTrailingZeroCodeUnit()
+    {
+        const QByteArray sd = QByteArray::fromHex("0100048001020000");
+        const QString asStored = QString::fromUtf16(
+            reinterpret_cast<const char16_t *>(sd.constData()), sd.size() / 2);
+        QVERIFY(asStored.endsWith(QChar(u'\0')));
+        QCOMPARE(DrsWire::attributeValueText(0x00020119u, sd), asStored);
+        QCOMPARE(Drs::attributeValueBytes(0x00020119u, asStored),
+                 QList<QByteArray>() << sd);
+
+        DirectoryObject user = alice();
+        user.attributes.insert(QStringLiteral("nTSecurityDescriptor"), asStored);
+        const QList<DirectoryObject> batch{domainObject(), user};
+        DrsServer server;
+        server.setConfig(config());
+        server.setObjectProvider([batch]() { return batch; });
+
+        QByteArray handle;
+        quint32 werr = 1;
+        QVERIFY(DrsWire::parseDsBindReply(server.handleCall(0, DrsWire::dsBindRequest()),
+                                          &handle, &werr));
+        QList<DirectoryObject> objects;
+        quint64 usnHigh = 0;
+        bool moreData = true;
+        QVERIFY(DrsWire::parseGetNCChangesReply(
+            server.handleCall(3, DrsWire::getNCChangesRequest(handle, kBaseDn, 0, 1000)),
+            &objects, &usnHigh, &moreData, &werr));
+
+        QString pulled;
+        for (const DirectoryObject &object : objects) {
+            if (object.id == user.id)
+                pulled = object.attributes.value(QStringLiteral("nTSecurityDescriptor"));
+        }
+        QCOMPARE(pulled, asStored);
+    }
+
     void aPullAgentConvergesTwoStores()
     {
         SharedObjects shared;
