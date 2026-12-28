@@ -1464,6 +1464,11 @@ private slots:
         // second value (Box B 8134275543).
         objects[1].attributes.insert(QStringLiteral("objectGUID"),
                                      QStringLiteral("{0f8fad5b-d9cb-469f-a165-70867728950e}"));
+        // The store's sequence numbers stay off the wire: Samba's apply adds
+        // uSNChanged and uSNCreated itself, so a second value fails the
+        // single-value check (Box B 8134454033).
+        objects[1].attributes.insert(QStringLiteral("uSNChanged"), QStringLiteral("5555"));
+        objects[1].attributes.insert(QStringLiteral("uSNCreated"), QStringLiteral("5554"));
         // The parent container exists in the store with its own objectGUID.
         // pParentGuid must carry that GUID, not a hash of the parent DN: Samba
         // looks the parent up by GUID on the destination and fails the commit
@@ -1674,6 +1679,9 @@ private slots:
         // The account's identity is on the wire once, in pName's GUID.
         QVERIFY(!user->firstValue.contains(0x00090002u));
         QCOMPARE(user->guid, QByteArray::fromHex("5bad8f0fcbd99f46a16570867728950e"));
+        // The destination derives the sequence numbers itself.
+        QVERIFY(!user->firstValue.contains(0x00020078u)); // uSNChanged
+        QVERIFY(!user->firstValue.contains(0x00020013u)); // uSNCreated
     }
 
     // Samba's object conversion refuses an object whose attribute block is not

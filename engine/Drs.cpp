@@ -667,6 +667,10 @@ QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
         QStringLiteral("useraccountcontrol"), QStringLiteral("description"),
         QStringLiteral("isdeleted"), QStringLiteral("whenchanged"),
         QStringLiteral("instancetype"),
+        // The destination stamps its own sequence number on apply:
+        // replmd_replicated_apply_add adds uSNChanged (and uSNCreated) itself,
+        // so a second value fails the single-value check (Box B 8134454033).
+        QStringLiteral("usnchanged"), QStringLiteral("usncreated"),
         // Password material and this store's own bookkeeping.
         QStringLiteral("unicodepwd"), QStringLiteral("supplementalcredentials"),
         QStringLiteral("nthash"), QStringLiteral("userpasswordhash"),
