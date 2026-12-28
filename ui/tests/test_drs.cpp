@@ -1913,6 +1913,110 @@ private slots:
         QCOMPARE(readLe32(domainReply, 112), quint32(2));
     }
 
+    // The DNS application partitions (DomainDnsZones, ForestDnsZones) hang off
+    // the domain's root DN, and the root DSE lists them in namingContexts. A
+    // domain cycle must leave them out: their objects' parents live in their
+    // own NC, so the destination refused the commit with
+    // WERR_DS_DRA_MISSING_PARENT (Box B 8137152796). Each partition is served
+    // only on its own cycle.
+    void aDomainCycleLeavesOutTheDnsApplicationPartitions()
+    {
+        const QString domainDn = QStringLiteral("DC=corp,DC=example,DC=com");
+        const QString configDn = QStringLiteral("CN=Configuration,%1").arg(domainDn);
+        const QString schemaDn = QStringLiteral("CN=Schema,%1").arg(configDn);
+        const QString dnsDn = QStringLiteral("DC=DomainDnsZones,%1").arg(domainDn);
+        const QString forestDnsDn = QStringLiteral("DC=ForestDnsZones,%1").arg(domainDn);
+
+        QList<DirectoryObject> objects = fixture();
+        DirectoryObject rootDse;
+        // The store keeps multi-valued attributes '; '-joined, as the LDAP
+        // root DSE serves them.
+        rootDse.attributes.insert(QStringLiteral("namingContexts"),
+                                  QStringList{domainDn, configDn, schemaDn, dnsDn, forestDnsDn}
+                                      .join(QStringLiteral("; ")));
+        rootDse.attributes.insert(QStringLiteral("configurationNamingContext"), configDn);
+        rootDse.attributes.insert(QStringLiteral("schemaNamingContext"), schemaDn);
+        objects.append(rootDse);
+
+        objects[0].attributes.insert(QStringLiteral("instanceType"), QStringLiteral("5"));
+        DirectoryObject domainDns;
+        domainDns.id = dnsDn;
+        domainDns.name = QStringLiteral("DomainDnsZones");
+        domainDns.type = QStringLiteral("Container");
+        domainDns.attributes.insert(QStringLiteral("instanceType"), QStringLiteral("13"));
+        DirectoryObject domainDnsDeleted;
+        domainDnsDeleted.id = QStringLiteral("CN=Deleted Objects,%1").arg(dnsDn);
+        domainDnsDeleted.name = QStringLiteral("Deleted Objects");
+        domainDnsDeleted.type = QStringLiteral("Container");
+        DirectoryObject forestDns;
+        forestDns.id = forestDnsDn;
+        forestDns.name = QStringLiteral("ForestDnsZones");
+        forestDns.type = QStringLiteral("Container");
+        forestDns.attributes.insert(QStringLiteral("instanceType"), QStringLiteral("13"));
+        objects.append(domainDns);
+        objects.append(domainDnsDeleted);
+        objects.append(forestDns);
+
+        DrsServer server;
+        server.setConfig(config());
+        server.setObjectProvider([objects]() { return objects; });
+        const QByteArray handle = server.handleCall(0, bindRequest()).mid(64, 20);
+
+        const auto chainDns = [&server, &handle](const QString &ncDn) {
+            const QByteArray reply = server.handleCall(3, getNcChangesRequest(handle, ncDn));
+            Ndr::Reader reader(reply);
+            reader.skip(148);
+            QString pNcDn;
+            walkDsName(&reader, &pNcDn);
+            quint32 ignored = 0;
+            for (int i = 0; i < 5; ++i)
+                reader.u32(&ignored);
+            reader.skip(16);
+            reader.align(8);
+            quint64 high = 0, last = 0;
+            reader.u64(&high);
+            reader.u64(&last);
+            quint32 prefixCount = 0;
+            reader.u32(&prefixCount);
+            QVector<quint32> lengths;
+            for (quint32 i = 0; i < prefixCount; ++i) {
+                quint32 ndx = 0, length = 0, ref = 0;
+                reader.u32(&ndx);
+                reader.u32(&length);
+                reader.u32(&ref);
+                lengths.append(length);
+            }
+            for (quint32 length : lengths) {
+                quint32 maxCount = 0;
+                reader.u32(&maxCount);
+                QByteArray oid;
+                reader.bytes(int(length), &oid);
+            }
+            QList<ChainEntry> entries;
+            walkChain(&reader, &entries);
+            QStringList dns;
+            for (const ChainEntry &entry : entries)
+                dns.append(entry.dn);
+            return dns;
+        };
+
+        const QByteArray domainReply = server.handleCall(3, getNcChangesRequest(handle, domainDn));
+        QCOMPARE(readLe32(domainReply, 112), quint32(2)); // cNumObjects: domain and user
+        QCOMPARE(readLe32(domainReply, 128), quint32(2)); // cNumNcSizeObjectsc: this NC only
+        const QStringList domainDns_ = chainDns(domainDn);
+        QCOMPARE(domainDns_.size(), 2);
+        for (const QString &dn : domainDns_) {
+            QVERIFY(!dn.contains(QStringLiteral("DnsZones"), Qt::CaseInsensitive));
+        }
+
+        // The application partition is served on its own cycle, with both of
+        // its objects and nothing from the domain partition.
+        const QStringList served = chainDns(dnsDn);
+        QCOMPARE(served.size(), 2);
+        QVERIFY(served.contains(dnsDn));
+        QVERIFY(served.contains(QStringLiteral("CN=Deleted Objects,%1").arg(dnsDn)));
+    }
+
     void domainControllerInfoDescribesThisDc()
     {
         DrsServer server;

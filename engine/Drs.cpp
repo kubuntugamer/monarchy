@@ -1965,6 +1965,46 @@ QByteArray DrsServer::drsGetNCChanges(const QByteArray &stub)
             }
         }
     }
+    // Every naming context root other than the one asked for is foreign. The
+    // root DSE lists them all in namingContexts, and each NC head says so in
+    // instanceType (IT_NC_HEAD, 0x4). The DNS application partitions
+    // (DomainDnsZones, ForestDnsZones) sit under the domain's root DN, so a
+    // suffix test alone swept them into the domain NC reply and sent a
+    // DomainDnsZones object whose parent the destination does not hold in the
+    // domain partition; Samba refused the commit with
+    // WERR_DS_DRA_MISSING_PARENT (Box B 8137152796). An ancestor of the
+    // requested NC is never foreign: a schema or configuration cycle runs
+    // through the domain's root DN.
+    const QString servedNc = ncDn.isEmpty() ? QString(baseDn()) : ncDn;
+    const auto isForeignRoot = [&ncDn, &servedNc](const QString &root) {
+        if (root.isEmpty())
+            return false;
+        if (!ncDn.isEmpty() && root.compare(ncDn, Qt::CaseInsensitive) == 0)
+            return false;
+        if (!servedNc.isEmpty()
+            && servedNc.endsWith(QLatin1Char(',') + root, Qt::CaseInsensitive))
+            return false;
+        return true;
+    };
+    for (const DirectoryObject &object : all) {
+        if (!object.id.isEmpty()) {
+            bool ok = false;
+            const quint32 instanceType =
+                object.attributes.value(QStringLiteral("instanceType")).toUInt(&ok);
+            if (ok && (instanceType & 0x00000004u) != 0 && isForeignRoot(object.id)
+                && !foreignNcs.contains(object.id, Qt::CaseInsensitive))
+                foreignNcs.append(object.id);
+            continue;
+        }
+        const QStringList roots = object.attributes.value(QStringLiteral("namingContexts"))
+                                      .split(QLatin1Char(';'), Qt::SkipEmptyParts);
+        for (const QString &part : roots) {
+            const QString root = part.trimmed();
+            if (isForeignRoot(root)
+                && !foreignNcs.contains(root, Qt::CaseInsensitive))
+                foreignNcs.append(root);
+        }
+    }
 
     // Target resolution: GUID first, then SID, then DN. An empty pNC or a
     // bare-NC DSNAME means the whole domain NC.
@@ -2032,8 +2072,27 @@ QByteArray DrsServer::drsGetNCChanges(const QByteArray &stub)
     const QUuid sourceDsa = m_sourceDsaGuid.isNull()
         ? Drs::sourceDsaGuid(m_config.domainSid, dsaName())
         : m_sourceDsaGuid;
-    const QString replyNcDn =
-        ncDn.isEmpty() ? QString(baseDn()) : ncDn;
+    const QString replyNcDn = servedNc;
+    // What a stock DC reports in cNumNcSizeObjectsc: the objects of this NC,
+    // not the whole store's.
+    quint32 ncObjectCount = 0;
+    for (const DirectoryObject &object : all) {
+        if (object.id.isEmpty())
+            continue;
+        if (!replyNcDn.isEmpty() && object.id.compare(replyNcDn, Qt::CaseInsensitive) != 0
+            && !object.id.endsWith(QLatin1Char(',') + replyNcDn, Qt::CaseInsensitive))
+            continue;
+        bool foreign = false;
+        for (const QString &root : foreignNcs) {
+            if (object.id.compare(root, Qt::CaseInsensitive) == 0
+                || object.id.endsWith(QLatin1Char(',') + root, Qt::CaseInsensitive)) {
+                foreign = true;
+                break;
+            }
+        }
+        if (!foreign)
+            ++ncObjectCount;
+    }
 
     // Renders the reply for the first `count` changes. storeUsn() keeps an
     // object with no real uSNChanged below the store's own USN space (writing
@@ -2079,7 +2138,7 @@ QByteArray DrsServer::drsGetNCChanges(const QByteArray &stub)
         arm.spine.append(u32Piece(batch.isEmpty() ? 0 : refs.take())); // pObjects
         arm.spine.append(u32Piece(moreData ? 1u : 0u));                // fMoreData
         if (outVersion == 6) {
-            arm.spine.append(u32Piece(quint32(all.count()))); // cNumNcSizeObjectsc
+            arm.spine.append(u32Piece(ncObjectCount));       // cNumNcSizeObjectsc
             arm.spine.append(u32Piece(0u));                   // cNumNcSizeValues
             arm.spine.append(u32Piece(0u));                   // cNumValues
             arm.spine.append(u32Piece(0u));                   // rgValues: none
