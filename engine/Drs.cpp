@@ -380,6 +380,15 @@ QList<QByteArray> encodeAttributeValues(quint32 attid, const QString &text)
     const quint8 syntax = Drs::attributeSyntaxForId(attid);
     if (syntax == 0)
         return out;
+    // nTSecurityDescriptor is one self-relative security descriptor kept as
+    // its raw bytes in a UTF-16 string. It is one binary value, not a list:
+    // splitting it on ';' would cut it at any 0x003B code unit (Box B
+    // 8134865899 noted the risk), so it bypasses the split and travels whole.
+    if (syntax == 66) {
+        if (!text.isEmpty())
+            out.append(Ndr::utf16le(text));
+        return out;
+    }
     // The store keeps multi-valued attributes ';'-joined, the same convention
     // the reader writes and objectClass already uses.
     const QStringList parts = text.split(QLatin1Char(';'));

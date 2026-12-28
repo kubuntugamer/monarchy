@@ -720,6 +720,52 @@ private slots:
                  QList<QByteArray>());
     }
 
+    // Every locally created object carries an nTSecurityDescriptor: the store
+    // left the provisioner's and SAMR/LDAP adds without one, and Samba's
+    // descriptor_prepare_commit refuses a commit whose just-added record has no
+    // descriptor (Box B 8134865899: kadmin, CYBERDYNEDC1, Power Users,
+    // kvlocal). It is one raw binary value kept in a UTF-16 string; syntax 66
+    // puts it back on the wire whole and never splits it on ';'.
+    void localObjectsCarryASecurityDescriptor()
+    {
+        LdapServer store;
+        DirectoryObject domain;
+        domain.id = QStringLiteral("DC=corp,DC=example,DC=com");
+        domain.name = QStringLiteral("corp.example.com");
+        domain.type = QStringLiteral("Domain");
+        domain.attributes.insert(QStringLiteral("objectSid"), QStringLiteral("S-1-5-21-1-2-3"));
+        store.addObject(domain);
+        DirectoryObject user;
+        user.id = QStringLiteral("CN=kadmin,CN=Users,DC=corp,DC=example,DC=com");
+        user.name = QStringLiteral("kadmin");
+        user.type = QStringLiteral("User");
+        store.addObject(user);
+
+        QString stored;
+        for (const DirectoryObject &object : store.objects()) {
+            if (object.id == user.id)
+                stored = object.attributes.value(QStringLiteral("nTSecurityDescriptor"));
+        }
+        QVERIFY(!stored.isEmpty());
+        const QList<QByteArray> wire = Drs::attributeValueBytes(0x00020119u, stored);
+        QCOMPARE(wire.size(), 1);
+        const QByteArray sd = wire.first();
+        // Self-relative revision 1 with a DACL, owner and group Domain Admins
+        // (S-1-5-21-1-2-3-512).
+        QVERIFY(sd.size() >= 20);
+        QCOMPARE(quint8(sd.at(0)), quint8(1));
+        QCOMPARE(readLe32(sd, 4), quint32(20));
+        QVERIFY(sd.contains(Ndr::sidFromString(QStringLiteral("S-1-5-21-1-2-3-512"))));
+
+        // A descriptor that holds a ';' code unit (003B) stays one value.
+        const QByteArray withSemicolon = QByteArray::fromHex("010004803b000100");
+        const QString asStored = QString::fromUtf16(
+            reinterpret_cast<const char16_t *>(withSemicolon.constData()),
+            withSemicolon.size() / 2);
+        QCOMPARE(Drs::attributeValueBytes(0x00020119u, asStored),
+                 QList<QByteArray>() << withSemicolon);
+    }
+
     void aKerberosBindCompletesTheDceExchange()
     {
         DrsServer server;

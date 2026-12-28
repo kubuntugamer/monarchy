@@ -1025,6 +1025,7 @@ void LdapServer::setObjects(const QList<DirectoryObject> &objects) {
                                          ? QDateTime::currentDateTimeUtc().toString(Qt::ISODate)
                                          : created);
         }
+        ensureDefaultSecurityDescriptor(object);
     }
     // uSNChanged has to keep moving forward across a restart. The counter lives
     // in memory, so a store that already holds USNs up to 1031 would otherwise
@@ -1917,6 +1918,79 @@ QString LdapServer::domainSidPrefix() const
         }
     }
     return QString();
+}
+
+// Every object AD serves carries an nTSecurityDescriptor. Objects this DC
+// creates itself (the provisioner's seed, SAMR and LDAP adds, the controller
+// account) had none, and Samba's descriptor_prepare_commit refuses a commit
+// whose just-added record has no nTSecurityDescriptor (Box B 8134865899:
+// kadmin, CYBERDYNEDC1, Power Users, kvlocal). Give a locally created object a
+// self-relative descriptor: owner and group Domain Admins (BUILTIN\
+// Administrators when the store has no domain SID yet), a DACL granting
+// Domain Admins and SYSTEM full control and Authenticated Users read. The
+// store keeps the descriptor the way a pull puts it there — the raw bytes in
+// a UTF-16 string — and encodeAttributeValues (syntax 66) puts them back on
+// the wire unchanged.
+void LdapServer::ensureDefaultSecurityDescriptor(DirectoryObject &object)
+{
+    if (object.id.isEmpty())
+        return;
+    for (auto it = object.attributes.constBegin(); it != object.attributes.constEnd(); ++it) {
+        if (it.key().compare(QLatin1String("nTSecurityDescriptor"), Qt::CaseInsensitive) == 0
+            && !it.value().isEmpty())
+            return;
+    }
+    const QString domainSid = domainSidPrefix();
+    const QString adminSid = domainSid.isEmpty() ? QStringLiteral("S-1-5-32-544")
+                                                 : domainSid + QStringLiteral("-512");
+    const QByteArray administrators = Ndr::sidFromString(adminSid);
+    const QByteArray system = Ndr::sidFromString(QStringLiteral("S-1-5-18"));
+    const QByteArray authenticated = Ndr::sidFromString(QStringLiteral("S-1-5-11"));
+    const auto appendLe16 = [](QByteArray &out, quint16 value) {
+        out.append(char(value & 0xff));
+        out.append(char((value >> 8) & 0xff));
+    };
+    const auto appendLe32 = [](QByteArray &out, quint32 value) {
+        for (int i = 0; i < 4; ++i)
+            out.append(char((value >> (8 * i)) & 0xff));
+    };
+    const auto ace = [&appendLe16, &appendLe32](const QByteArray &sid, quint32 mask) {
+        QByteArray out;
+        out.append(char(0)); // ACCESS_ALLOWED_ACE_TYPE
+        out.append(char(0)); // InheritFlags
+        appendLe16(out, quint16(4 + 4 + sid.size()));
+        appendLe32(out, mask);
+        out.append(sid);
+        return out;
+    };
+    QByteArray aces;
+    aces.append(ace(administrators, 0x000f01ffu)); // FULL_CONTROL on DS objects
+    aces.append(ace(system, 0x000f01ffu));
+    aces.append(ace(authenticated, 0x00020094u)); // read and list
+    QByteArray acl;
+    acl.append(char(2)); // ACL_REVISION
+    acl.append(char(0));
+    appendLe16(acl, quint16(8 + aces.size()));
+    appendLe16(acl, quint16(3)); // AceCount
+    appendLe16(acl, quint16(0));
+    acl.append(aces);
+    const int ownerOffset = 20;
+    const int groupOffset = ownerOffset + administrators.size();
+    const int daclOffset = groupOffset + administrators.size();
+    QByteArray sd;
+    sd.append(char(1)); // SECURITY_DESCRIPTOR_REVISION
+    sd.append(char(0));
+    appendLe16(sd, quint16(0x8004)); // SE_SELF_RELATIVE | SE_DACL_PRESENT
+    appendLe32(sd, quint32(ownerOffset));
+    appendLe32(sd, quint32(groupOffset));
+    appendLe32(sd, 0); // no SACL
+    appendLe32(sd, quint32(daclOffset));
+    sd.append(administrators); // owner
+    sd.append(administrators); // group
+    sd.append(acl);
+    object.attributes.insert(
+        QStringLiteral("nTSecurityDescriptor"),
+        QString::fromUtf16(reinterpret_cast<const char16_t *>(sd.constData()), sd.size() / 2));
 }
 
 quint32 LdapServer::nextRid() const

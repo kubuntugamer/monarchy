@@ -142,6 +142,7 @@ public:
         // seeded object — a group with no partner-side twin — had nothing.
         if (!obj.attributes.contains(QStringLiteral("whenChanged")))
             obj.attributes.insert(QStringLiteral("whenChanged"), now);
+        ensureDefaultSecurityDescriptor(obj);
         m_objects.append(obj);
         normalizeMembership();
         ensureRootDse();
@@ -449,6 +450,10 @@ private:
 
     // SID of the domain itself, taken from the objects already in the store.
     QString domainSidPrefix() const;
+    // Gives a locally created object a self-relative nTSecurityDescriptor when
+    // it has none, so the store and the wire agree and a partner's commit does
+    // not refuse the record for a missing descriptor (Box B 8134865899).
+    void ensureDefaultSecurityDescriptor(DirectoryObject &object);
     long long nextUsn();
     quint64 m_nextPagedId = 1;
     void ensureRootDse();
