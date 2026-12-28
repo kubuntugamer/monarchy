@@ -780,7 +780,8 @@ Node metaDataNode(quint32 count, const QDateTime &changed, const QUuid &invocati
 // of the deferrals: the next element first, then the DSNAME, then the
 // attribute array, then the parent GUID, then the metadata array.
 Node chainElement(int index, const QList<DirectoryObject> &batch,
-                  const QString &baseDn, const QUuid &invocation, Referents &refs)
+                  const QList<DirectoryObject> &all, const QString &baseDn,
+                  const QUuid &invocation, Referents &refs)
 {
     const DirectoryObject object = batch.at(index);
     const QString dn = object.id;
@@ -804,13 +805,31 @@ Node chainElement(int index, const QList<DirectoryObject> &batch,
     element.spine.append(u32Piece(refs.take()));            // pMetaDataExt
 
     if (index + 1 < batch.count())
-        element.children.append(chainElement(index + 1, batch, baseDn, invocation, refs));
+        element.children.append(
+            chainElement(index + 1, batch, all, baseDn, invocation, refs));
     element.children.append(dsNameNode(dn, guid, sidText));
     if (!attrs.isEmpty())
         element.children.append(attrBlockNode(attrs, refs));
     if (!ncHead) {
+        // pParentGuid is the parent object's objectGUID, not a hash of its DN:
+        // Samba's dsdb_replicated_objects_commit looks the parent up by GUID
+        // on the destination and refuses the object with
+        // WERR_DS_DRA_MISSING_PARENT when it is not found (Box B 8133908036:
+        // CN=kadmin's parent CN=Users exists on MINERVA as c16652a7-..., while
+        // the hash 2794cbfb-... matched nothing). Fall back to the derived
+        // GUID only when the parent object is not in the store.
+        const QString parentDn = dn.section(QLatin1Char(','), 1);
+        QUuid parentGuid;
+        for (const DirectoryObject &candidate : all) {
+            if (candidate.id.compare(parentDn, Qt::CaseInsensitive) == 0) {
+                parentGuid = objectWireGuid(candidate);
+                break;
+            }
+        }
+        if (parentGuid.isNull())
+            parentGuid = objectGuidFor(parentDn);
         Node parent;
-        parent.spine.append(guidPiece(objectGuidFor(dn.section(QLatin1Char(','), 1))));
+        parent.spine.append(guidPiece(parentGuid));
         element.children.append(parent);
     }
     QDateTime changed = QDateTime::fromString(
@@ -2027,7 +2046,7 @@ QByteArray DrsServer::drsGetNCChanges(const QByteArray &stub)
             // The chain is rooted at the NC the request named, not always at the
             // domain: a configuration-NC cycle lists configuration objects under
             // the configuration root.
-            chain = chainElement(0, batch, replyNcDn, invocation, refs);
+            chain = chainElement(0, batch, all, replyNcDn, invocation, refs);
             QByteArray chainBytes;
             flatten(chain, chainBytes, 0);
             numBytes = quint32(chainBytes.size());

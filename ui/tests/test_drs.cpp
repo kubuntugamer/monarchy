@@ -275,6 +275,7 @@ struct ChainEntry {
     quint64 metaChangeTime = 0;
     QByteArray metaInvocation;
     quint64 metaUsn = 0;
+    QByteArray parentGuid; // pParentGuid body, empty on the NC head
 };
 
 bool walkDsName(Ndr::Reader *reader, QString *dn)
@@ -376,7 +377,7 @@ bool walkChain(Ndr::Reader *reader, QList<ChainEntry> *entries)
     if (attrCount != 0 && !walkAttrBlock(reader, attrCount, &entry))
         return false;
     if (isNcHead == 0) {
-        if (!reader->skip(16)) // the parent GUID body
+        if (!reader->bytes(16, &entry.parentGuid)) // the parent GUID body
             return false;
     }
     if (metaDataRef != 0) {
@@ -1448,6 +1449,17 @@ private slots:
         QList<DirectoryObject> objects = fixture();
         objects[1].attributes.insert(QStringLiteral("showInAdvancedViewOnly"),
                                      QStringLiteral("TRUE"));
+        // The parent container exists in the store with its own objectGUID.
+        // pParentGuid must carry that GUID, not a hash of the parent DN: Samba
+        // looks the parent up by GUID on the destination and fails the commit
+        // with WERR_DS_DRA_MISSING_PARENT otherwise (Box B 8133908036).
+        DirectoryObject users;
+        users.id = QStringLiteral("CN=Users,DC=corp,DC=example,DC=com");
+        users.name = QStringLiteral("Users");
+        users.type = QStringLiteral("Container");
+        users.attributes.insert(QStringLiteral("objectGUID"),
+                                QStringLiteral("{c16652a7-0be2-42ce-83e1-3cd3484148fb}"));
+        objects.append(users);
         DrsServer server;
         server.setConfig(config());
         server.setObjectProvider([objects]() { return objects; });
@@ -1469,11 +1481,11 @@ private slots:
         QCOMPARE(readLe32(reply, 100), quint32(42)); // PrefixTableSrc.PrefixCount
         QVERIFY(readLe32(reply, 104) != 0);        // pPrefixEntry referent
         QCOMPARE(readLe32(reply, 108), quint32(0)); // ulExtendedRet: no extended op
-        QCOMPARE(readLe32(reply, 112), quint32(2)); // cNumObjects
+        QCOMPARE(readLe32(reply, 112), quint32(3)); // cNumObjects
         QVERIFY(readLe32(reply, 116) != 0);        // cNumBytes
         QVERIFY(readLe32(reply, 120) != 0);        // pObjects referent
         QCOMPARE(readLe32(reply, 124), quint32(0)); // fMoreData
-        QCOMPARE(readLe32(reply, 128), quint32(2)); // cNumNcSizeObjectsc
+        QCOMPARE(readLe32(reply, 128), quint32(3)); // cNumNcSizeObjectsc
 
         // The deferred region, walked in the order the peer reads it.
         Ndr::Reader reader(reply);
@@ -1558,7 +1570,7 @@ private slots:
         // The chain: every object, deep element first, with its attributes.
         QList<ChainEntry> entries;
         QVERIFY(walkChain(&reader, &entries));
-        QCOMPARE(entries.size(), 2);
+        QCOMPARE(entries.size(), 3);
 
         QCOMPARE(readLe32(reply, reply.size() - 4), quint32(0)); // ErrorCode
 
@@ -1571,8 +1583,20 @@ private slots:
                     "CN=Administrator,CN=Users,DC=corp,DC=example,DC=com"))
                 user = &entry;
         }
+        const ChainEntry *container = nullptr;
+        for (const ChainEntry &entry : entries) {
+            if (entry.dn == QStringLiteral("CN=Users,DC=corp,DC=example,DC=com"))
+                container = &entry;
+        }
         QVERIFY(domain);
         QVERIFY(user);
+        QVERIFY(container);
+        // The NC head has no parent GUID; the container's parent is the domain
+        // (derived GUID, no stored objectGUID); the account's parent is the
+        // container, whose stored objectGUID travels as pParentGuid.
+        QVERIFY(domain->parentGuid.isEmpty());
+        QCOMPARE(user->parentGuid,
+                 QByteArray::fromHex("a75266c1e20bce4283e13cd3484148fb"));
 
         // The domain NC head serves name, DN, objectClass, cn, objectGuid and
         // instanceType — six attributes, in that order.
