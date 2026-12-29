@@ -389,9 +389,17 @@ QList<QByteArray> encodeAttributeValues(quint32 attid, const QString &text)
             out.append(Ndr::utf16le(text));
         return out;
     }
+    // A single-valued attribute can hold ';' inside its one value: gPLink is
+    // "[LDAP://CN=...;0]" and gPOptions is the word beside it. Splitting them
+    // sent two values and Samba refused the NC root ("SINGLE-VALUE attribute
+    // gPLink ... specified more than once", Box B 8173966161), so both travel
+    // whole.
+    const bool wholeValue = attid == Drs::attributeIdForName(QStringLiteral("gPLink"))
+                            || attid == Drs::attributeIdForName(QStringLiteral("gPOptions"));
     // The store keeps multi-valued attributes ';'-joined, the same convention
     // the reader writes and objectClass already uses.
-    const QStringList parts = text.split(QLatin1Char(';'));
+    const QStringList parts = wholeValue ? QStringList{text}
+                                         : text.split(QLatin1Char(';'));
     for (const QString &part : parts) {
         if (part.isEmpty())
             continue;

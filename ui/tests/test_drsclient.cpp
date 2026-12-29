@@ -1592,6 +1592,25 @@ private slots:
         QVERIFY(wire.first().endsWith(chars));
     }
 
+    // gPLink is single-valued and its value holds ';' before the flags word.
+    // Splitting on ';' sent "[LDAP://..." and "0]" as two values, and Samba
+    // refused the NC root in its commit (Box B 8173966161).
+    void aSingleValuedGPLinkIsNotSplitOnItsSemicolon()
+    {
+        const quint32 gPLink = 0x0009037Bu;
+        const QString link = QStringLiteral(
+            "[LDAP://CN={31B2F340-016D-11D2-945F-00C04FB984F9},CN=Policies,CN=System,"
+            "DC=cyberdyne,DC=lan;0]");
+        const QList<QByteArray> wire = Drs::attributeValueBytes(gPLink, link);
+        QCOMPARE(wire.size(), 1);
+        QCOMPARE(wire.first(), Ndr::utf16le(link));
+
+        // gPOptions is the other single-valued attribute beside it, an INTEGER.
+        const quint32 gPOptions = 0x0009037Cu;
+        QCOMPARE(Drs::attributeValueBytes(gPOptions, QStringLiteral("0")),
+                 QList<QByteArray>() << QByteArray::fromHex("00000000"));
+    }
+
     void aPullAgentConvergesTwoStores()
     {
         SharedObjects shared;
