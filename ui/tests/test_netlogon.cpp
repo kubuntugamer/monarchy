@@ -534,6 +534,7 @@ private slots:
     void interactiveAndServiceLogonClasses_data();
     void interactiveAndServiceLogonClasses();
     void passwordSet2WritesTheMachineHash();
+    void oneChannelStepsAcrossBothNames();
     void rejectsAChannelCredentialFromTheWrongPassword();
     void dcLocatorNamesThisDc();
     void trustChannelUsesTheTrustSecret();
@@ -1707,6 +1708,82 @@ void NetlogonTest::passwordSet2WritesTheMachineHash()
     QCOMPARE(readLe32(reply, 12), quint32(0));
     QCOMPARE(writtenDn, machine.id);
     // Only the hash of the new password reaches the directory.
+    QCOMPARE(writtenHash, Ntlm::ntowfV1(QStringLiteral("N3w!Machine#42")));
+}
+
+// A workstation names its channel by computer name on LogonGetDomainInfo and
+// by account name on ServerPasswordSet2. Both names must resolve to the one
+// channel state: two copies would step only the one the call looked up, and
+// the client's next credential (derived from the shared chain) would be refused
+// with STATUS_ACCESS_DENIED before the password write. A Windows 2000
+// workstation does exactly this when its 30-day machine password roll fires.
+void NetlogonTest::oneChannelStepsAcrossBothNames()
+{
+    NetlogonServer server;
+    Netlogon::Config config;
+    config.netbios = QStringLiteral("CORP");
+    config.realm = QStringLiteral("CORP.EXAMPLE.COM");
+    config.dnsDomain = QStringLiteral("corp.example.com");
+    config.dcName = QStringLiteral("DC1");
+    config.dcHost = QStringLiteral("dc1.corp.example.com");
+    config.domainSid = QStringLiteral("S-1-5-21-1-2-3");
+    server.setConfig(config);
+
+    const QByteArray oldHash = Ntlm::ntowfV1(QStringLiteral("Mach!neP@ss1"));
+    const DirectoryObject machine = machineAccount(oldHash);
+    server.setObjectProvider([machine]() { return QList<DirectoryObject>{machine}; });
+
+    QString writtenDn;
+    QByteArray writtenHash;
+    Netlogon::WriteBackend writes;
+    writes.setNtHash = [&writtenDn, &writtenHash](const QString &dn, const QByteArray &hash,
+                                                  QString *) {
+        writtenDn = dn;
+        writtenHash = hash;
+        return true;
+    };
+    server.setWriteBackend(writes);
+
+    const quint32 flags = Netlogon::kNegStrongKeys | Netlogon::kNegPasswordSet2
+                          | Netlogon::kNegGetDomainInfo | Netlogon::kNegSupportsAes;
+    const ChannelFixture channel = openChannel(server, oldHash, flags);
+    QVERIFY(channel.ok);
+
+    // Step one: LogonGetDomainInfo, naming the computer "DC1".
+    const quint32 domainInfoTimestamp = 77;
+    QByteArray domainInfo;
+    appendStringArray(domainInfo, QStringLiteral("\\\\DC1"));
+    appendPointerString(domainInfo, QStringLiteral("DC1"), 0x00020000u + quint32(domainInfo.size()));
+    domainInfo.append(nextCredential(channel.seed, domainInfoTimestamp, channel.sessionKey,
+                                     channel.flags, false));
+    appendLe32(domainInfo, domainInfoTimestamp);
+    domainInfo.append(QByteArray(12, '\0')); // return_authenticator
+    appendLe32(domainInfo, 1);              // level
+    appendLe32(domainInfo, 1);              // the query union's discriminant
+    appendLe32(domainInfo, 1);              // netr_WorkstationInformation it registers
+    const QByteArray domainInfoReply =
+        server.handleCall(Netlogon::OpLogonGetDomainInfo, domainInfo);
+    QVERIFY(domainInfoReply.size() > 200);
+    QCOMPARE(readLe32(domainInfoReply, int(domainInfoReply.size()) - 4), quint32(0));
+
+    // Step two: ServerPasswordSet2, naming the account "DC1$" and stepping from
+    // the seed step one left behind.
+    const quint32 passwordTimestamp = domainInfoTimestamp + 2;
+    const QByteArray seed = advanceSeed(channel.seed, domainInfoTimestamp);
+    const QByteArray password = Ndr::utf16le(QStringLiteral("N3w!Machine#42")) + QByteArray(2, '\0');
+    QByteArray plain(512, '\0');
+    plain.replace(512 - password.size(), password.size(), password);
+    const QByteArray passwordReply = server.handleCall(
+        Netlogon::OpServerPasswordSet2,
+        passwordSetRequest(QStringLiteral("DC1$"), QStringLiteral("DC1"),
+                           nextCredential(seed, passwordTimestamp, channel.sessionKey,
+                                          channel.flags, false),
+                           passwordTimestamp, Krb5::rc4(channel.sessionKey, plain),
+                           quint32(password.size())));
+    QCOMPARE(passwordReply.size(), 16);
+    QCOMPARE(readLe32(passwordReply, 8), passwordTimestamp);
+    QCOMPARE(readLe32(passwordReply, 12), quint32(0));
+    QCOMPARE(writtenDn, machine.id);
     QCOMPARE(writtenHash, Ntlm::ntowfV1(QStringLiteral("N3w!Machine#42")));
 }
 

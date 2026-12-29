@@ -766,6 +766,32 @@ void NetlogonServer::setConfig(const Netlogon::Config &config)
     m_config = config;
 }
 
+NetlogonServer::Channel *NetlogonServer::channelFor(const QString &name)
+{
+    auto it = m_channels.find(name.toLower());
+    if (it != m_channels.end())
+        return &it.value();
+    for (auto i = m_channels.begin(); i != m_channels.end(); ++i) {
+        if (i->accountName.compare(name, Qt::CaseInsensitive) == 0
+            || i->computerName.compare(name, Qt::CaseInsensitive) == 0)
+            return &i.value();
+    }
+    return nullptr;
+}
+
+const NetlogonServer::Channel *NetlogonServer::channelFor(const QString &name) const
+{
+    const auto it = m_channels.constFind(name.toLower());
+    if (it != m_channels.constEnd())
+        return &it.value();
+    for (auto i = m_channels.constBegin(); i != m_channels.constEnd(); ++i) {
+        if (i->accountName.compare(name, Qt::CaseInsensitive) == 0
+            || i->computerName.compare(name, Qt::CaseInsensitive) == 0)
+            return &i.value();
+    }
+    return nullptr;
+}
+
 bool NetlogonServer::schannelCredentials(const QString &domain, const QString &computer,
                                          Rpc::SchannelCredentials *credentials) const
 {
@@ -777,8 +803,8 @@ bool NetlogonServer::schannelCredentials(const QString &domain, const QString &c
         return false;
     }
 
-    const auto channel = m_channels.constFind(computer.toLower());
-    if (channel == m_channels.constEnd() || channel->sessionKey.isEmpty())
+    const Channel *channel = channelFor(computer);
+    if (!channel || channel->sessionKey.isEmpty())
         return false;
 
     credentials->sessionKey = channel->sessionKey;
@@ -1071,8 +1097,9 @@ QByteArray NetlogonServer::serverAuthenticate(const QByteArray &stub, quint16 op
     channel.sid = account.attributes.value(QStringLiteral("objectSid"));
     channel.computerName = computerName;
     channel.channelType = channelType;
+    // Stored once, by account name: computer-name lookups find it through
+    // channel.computerName, so one step advances the single channel state.
     m_channels.insert(accountName.toLower(), channel);
-    m_channels.insert(computerName.toLower(), channel);
     m_challenges.remove(computerName.toLower());
 
     QByteArray out = channel.server;
@@ -1121,11 +1148,11 @@ QByteArray NetlogonServer::logonGetCapabilities(const QByteArray &stub)
         return statusOnly(kStatusInvalidParameter);
 
     const QString key = computerName.isEmpty() ? serverName : computerName;
-    auto channel = m_channels.find(key.toLower());
-    if (channel == m_channels.end())
+    Channel *channel = channelFor(key);
+    if (!channel)
         return statusOnly(kStatusNoTrustSamAccount);
     QByteArray reply;
-    if (!stepAuthenticator(&channel.value(), timestamp, credential, &reply))
+    if (!stepAuthenticator(channel, timestamp, credential, &reply))
         return statusOnly(kStatusAccessDenied);
 
     // The capability arm follows the return authenticator, then the status. The
@@ -1176,13 +1203,13 @@ QByteArray NetlogonServer::logonGetDomainInfo(const QByteArray &stub)
     // client will read: a refusal carries no reply credential, and advancing
     // this side's chain alone would desync every call after it.
     const QString key = computerName.isEmpty() ? serverName : computerName;
-    auto channel = m_channels.find(key.toLower());
-    if (channel == m_channels.end())
+    Channel *channel = channelFor(key);
+    if (!channel)
         return statusOnly(kStatusNoTrustSamAccount);
     if (level != 1)
         return statusOnly(kStatusInvalidInfoClass);
     QByteArray reply;
-    if (!stepAuthenticator(&channel.value(), timestamp, credential, &reply))
+    if (!stepAuthenticator(channel, timestamp, credential, &reply))
         return statusOnly(kStatusAccessDenied);
 
     QByteArray out = reply;
@@ -1274,11 +1301,11 @@ QByteArray NetlogonServer::serverPasswordSet2(const QByteArray &stub)
     Q_UNUSED(serverName)
     Q_UNUSED(channelType)
 
-    auto channel = m_channels.find(accountName.toLower());
-    if (channel == m_channels.end())
+    Channel *channel = channelFor(accountName);
+    if (!channel)
         return statusOnly(kStatusNoTrustSamAccount);
     QByteArray reply;
-    if (!stepAuthenticator(&channel.value(), timestamp, credential, &reply))
+    if (!stepAuthenticator(channel, timestamp, credential, &reply))
         return statusOnly(kStatusAccessDenied);
 
     // MS-NRPC 3.1.4.4.5: the 512-byte buffer is the new password, UTF-16LE and
@@ -1394,15 +1421,15 @@ QByteArray NetlogonServer::serverTrustPasswordsGet(const QByteArray &stub)
         return statusOnly(kStatusInvalidParameter);
     Q_UNUSED(serverName)
 
-    auto channel = m_channels.find(accountName.toLower());
-    if (channel == m_channels.end())
+    Channel *channel = channelFor(accountName);
+    if (!channel)
         return statusOnly(kStatusNoTrustSamAccount);
     if (channel->accountName.compare(accountName, Qt::CaseInsensitive) != 0
         || channel->computerName.compare(computerName, Qt::CaseInsensitive) != 0
         || channel->channelType != channelType)
         return statusOnly(kStatusInvalidParameter);
     QByteArray reply;
-    if (!stepAuthenticator(&channel.value(), timestamp, credential, &reply))
+    if (!stepAuthenticator(channel, timestamp, credential, &reply))
         return statusOnly(kStatusAccessDenied);
 
     QByteArray owf;
@@ -1563,13 +1590,13 @@ QByteArray NetlogonServer::samLogon(const QByteArray &stub, bool withAuthenticat
                  reader.position(), logonLevel, validationLevel, qPrintable(logonDomain),
                  qPrintable(logonAccount));
 
-    auto channel = m_channels.find(computerName.toLower());
-    if (channel == m_channels.end())
+    Channel *channel = channelFor(computerName);
+    if (!channel)
         return refused(kStatusNoTrustSamAccount);
     if (withAuthenticator) {
         if (!hasAuthenticator)
             return refused(kStatusNoTrustSamAccount);
-        if (!stepAuthenticator(&channel.value(), timestamp, requestCredential,
+        if (!stepAuthenticator(channel, timestamp, requestCredential,
                                &returnCredential))
             return refused(kStatusAccessDenied);
     }
@@ -1659,7 +1686,7 @@ QByteArray NetlogonServer::samLogon(const QByteArray &stub, bool withAuthenticat
         // ciphered under the channel's session key (MS-NRPC 3.1.4.4.1, the
         // netlogon password encryption; SAMR's password set uses the DES
         // transform instead), so they have to be unwrapped before the compare.
-        Ntlm::Sealer sealer(channel.value().sessionKey);
+        Ntlm::Sealer sealer(channel->sessionKey);
         const QByteArray ntOwf = sealer.apply(password.ntOwf);
         if (ntOwf.size() != 16 || !constantTimeEquals(ntHash, ntOwf)) {
             countBadPassword();

@@ -201,6 +201,11 @@ private:
     QByteArray logonGetDomainInfo(const QByteArray &stub);
     bool stepAuthenticator(Channel *channel, quint32 timestamp, const QByteArray &credential,
                            QByteArray *reply);
+    // One channel state per established channel. A client names the same
+    // channel by account name (DC1$) and by computer name (DC1); both resolve
+    // to the one state, so a step made through one name advances the other.
+    Channel *channelFor(const QString &name);
+    const Channel *channelFor(const QString &name) const;
 
     Netlogon::Config m_config;
     RpcServer *m_rpc = nullptr;
@@ -208,7 +213,7 @@ private:
     Netlogon::WriteBackend m_writes;
     int m_lmCompatibilityLevel = 3; // Ntlm::kDefaultLmCompatibilityLevel
     QHash<QString, Challenge> m_challenges; // by computer name, lower case
-    QHash<QString, Channel> m_channels;     // by account name, lower case
+    QHash<QString, Channel> m_channels;     // by account name, lower case; use channelFor
 };
 
 #endif // NETLOGON_H
