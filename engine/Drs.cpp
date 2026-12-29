@@ -1967,7 +1967,8 @@ QByteArray DrsServer::drsGetNCChanges(const QByteArray &stub)
     }
     // Every naming context root other than the one asked for is foreign. The
     // root DSE lists them all in namingContexts, and each NC head says so in
-    // instanceType (IT_NC_HEAD, 0x4). The DNS application partitions
+    // instanceType (IT_NC_HEAD, 0x1; 0x4 is IT_WRITE and most objects carry
+    // it — Samba 4.24.7 libds/common/flags.h:152-154). The DNS application partitions
     // (DomainDnsZones, ForestDnsZones) sit under the domain's root DN, so a
     // suffix test alone swept them into the domain NC reply and sent a
     // DomainDnsZones object whose parent the destination does not hold in the
@@ -1991,7 +1992,7 @@ QByteArray DrsServer::drsGetNCChanges(const QByteArray &stub)
             bool ok = false;
             const quint32 instanceType =
                 object.attributes.value(QStringLiteral("instanceType")).toUInt(&ok);
-            if (ok && (instanceType & 0x00000004u) != 0 && isForeignRoot(object.id)
+            if (ok && (instanceType & 0x00000001u) != 0 && isForeignRoot(object.id)
                 && !foreignNcs.contains(object.id, Qt::CaseInsensitive))
                 foreignNcs.append(object.id);
             continue;

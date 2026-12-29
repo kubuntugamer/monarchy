@@ -1939,6 +1939,10 @@ private slots:
         objects.append(rootDse);
 
         objects[0].attributes.insert(QStringLiteral("instanceType"), QStringLiteral("5"));
+        // An ordinary object carries instanceType 4 (IT_WRITE), not 0x1
+        // (IT_NC_HEAD): it belongs to the domain NC and must still be served
+        // (Box B 8137826009).
+        objects[1].attributes.insert(QStringLiteral("instanceType"), QStringLiteral("4"));
         DirectoryObject domainDns;
         domainDns.id = dnsDn;
         domainDns.name = QStringLiteral("DomainDnsZones");
