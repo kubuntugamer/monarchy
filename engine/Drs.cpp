@@ -300,14 +300,25 @@ QByteArray dsNameBytes(const QString &dn, const QUuid &guid, const QString &sidT
 // character count. Measured on a pulled user's objectCategory — 158 bytes
 // opening `9e000000 00000000` — where the deferred shape is what the chain's
 // pNC uses.
-QByteArray attributeDsNameBytes(const QString &dn, const QUuid &guid)
+QByteArray attributeDsNameBytes(const QString &dn, const QUuid &guid,
+                                const QString &sidText = QString())
 {
     const QByteArray chars = Ndr::utf16le(dn + QLatin1Char('\0'));
+    QByteArray sidBytes = sidText.isEmpty() ? QByteArray() : Ndr::sidFromString(sidText);
+    // The SID slot is fixed at 28 bytes (dom_sid28: at most five sub-authorities).
+    // A member's SID has to ride in it: without the SID component Samba stores
+    // the link as "<GUID=...>;DN" and dbcheck reports a missing DN SID component
+    // for member (Box B 8174271611).
+    if (sidBytes.size() > 28)
+        sidBytes.clear();
+    const quint32 sidLen = quint32(sidBytes.size());
+    while (sidBytes.size() < 28)
+        sidBytes.append('\0');
     QByteArray out;
     putLe32(out, quint32(4 + 4 + 16 + 28 + 4 + chars.size()));
-    putLe32(out, 0u); // SidLen: an attribute value names a DN, not a SID
+    putLe32(out, sidLen);
     out.append(guidBytes(guid));
-    out.append(QByteArray(28, '\0'));
+    out.append(sidBytes);
     putLe32(out, quint32(dn.size()));
     out.append(chars);
     return out;
@@ -609,7 +620,8 @@ QList<QPair<quint32, QList<QByteArray>>> addEntryAttributesBytes(const Directory
 // Attribute values served for one object, aligned to the canonical attids.
 // Password material (unicodePwd, supplementalCredentials) is deliberately not
 // served: this DC offers replication-level conformance, not secret export.
-QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
+QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid,
+                            const QList<DirectoryObject> &all)
 {
     QList<AttrValue> attrs;
     QSet<quint32> emitted;
@@ -656,8 +668,18 @@ QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
     }
     if (!object.members.isEmpty()) {
         QList<QByteArray> members;
-        for (const QString &memberDn : object.members)
-            members.append(attributeDsNameBytes(memberDn, objectGuidFor(memberDn)));
+        for (const QString &memberDn : object.members) {
+            QUuid memberGuid = objectGuidFor(memberDn);
+            QString memberSid;
+            for (const DirectoryObject &candidate : all) {
+                if (candidate.id.compare(memberDn, Qt::CaseInsensitive) == 0) {
+                    memberGuid = objectWireGuid(candidate);
+                    memberSid = candidate.attributes.value(QStringLiteral("objectSid"));
+                    break;
+                }
+            }
+            members.append(attributeDsNameBytes(memberDn, memberGuid, memberSid));
+        }
         add(kAttidMember, members);
     }
     // A tombstone is told apart by isDeleted alone: the store has already
@@ -689,8 +711,18 @@ QList<AttrValue> attrValues(const DirectoryObject &object, const QUuid &guid)
     }
     add(kAttidObjectClass, objectClasses);
     add(kAttidCn, {Ndr::utf16le(object.name)});
-    add(kAttidInstanceType,
-        {QByteArray::fromHex("04000000")}); // placeholder: instanceType = 4
+    // instanceType is the object's own stored value. The fixed 4 served every
+    // object, so an NC head arrived without IT_NC_HEAD (0x1) and dbcheck said
+    // "wrong instanceType 4 on DC=..., should be 5" (Box B 8174271611).
+    // 4 (IT_WRITE) is kept only for a store that has no value for the object.
+    {
+        bool instanceOk = false;
+        const quint32 instanceType =
+            object.attributes.value(QStringLiteral("instanceType")).toUInt(&instanceOk);
+        QByteArray instanceValue;
+        putLe32(instanceValue, instanceOk ? instanceType : 4u);
+        add(kAttidInstanceType, {instanceValue});
+    }
 
     // Everything else the store holds, named by the same table the reader names
     // attributes with. Without this a pull from this DC carried fifteen
@@ -829,7 +861,7 @@ Node chainElement(int index, const QList<DirectoryObject> &batch,
     const QUuid guid = objectWireGuid(object);
     const QString sidText = object.attributes.value(QStringLiteral("objectSid"));
     const bool ncHead = dn.compare(baseDn, Qt::CaseInsensitive) == 0;
-    const QList<AttrValue> attrs = attrValues(object, guid);
+    const QList<AttrValue> attrs = attrValues(object, guid, all);
 
     Node element;
     // REPLENTINFLIST: pNextEntInf, ENTINF{pName, ulFlags, AttrBlock},

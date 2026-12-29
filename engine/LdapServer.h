@@ -34,6 +34,10 @@ class QUdpSocket;
 // "top;server" — neither a class a filter matches nor the multi-valued list a
 // Windows DC returns. Every reader and writer of a list goes through these.
 QStringList splitAttributeValues(const QString &stored);
+// Same split, but for an attribute whose single value may hold ';' itself:
+// gPLink is "[LDAP://...;0]" and gPOptions is the word beside it, so both stay
+// whole on the LDAP side as they do on the DRS wire (Box B 8174271611).
+QStringList splitAttributeValuesFor(const QString &attributeName, const QString &stored);
 QString joinAttributeValues(const QStringList &values);
 
 // A minimal in-process LDAP server (RFC 4511 subset) so Monarchy can act as a DC

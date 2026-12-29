@@ -48,6 +48,16 @@ QStringList splitAttributeValues(const QString &stored)
     return out;
 }
 
+QStringList splitAttributeValuesFor(const QString &attributeName, const QString &stored)
+{
+    const QString key = attributeName.toLower();
+    if (key == QLatin1String("gplink") || key == QLatin1String("gpooptions")) {
+        const QString whole = stored.trimmed();
+        return whole.isEmpty() ? QStringList() : QStringList{whole};
+    }
+    return splitAttributeValues(stored);
+}
+
 QString joinAttributeValues(const QStringList &values)
 {
     return values.join(QStringLiteral("; "));
@@ -322,7 +332,7 @@ bool valueEquals(const DirectoryObject &o, const QString &attr, const QString &w
     if (value.compare(wanted, Qt::CaseInsensitive) == 0)
         return true;
     // Multi-valued attributes are stored as ';'-joined lists.
-    for (const QString &candidate : splitAttributeValues(value)) {
+    for (const QString &candidate : splitAttributeValuesFor(attr, value)) {
         if (candidate.compare(wanted.trimmed(), Qt::CaseInsensitive) == 0)
             return true;
     }
@@ -467,7 +477,7 @@ Pred parseFilter(const QByteArray &d, int &pos) {
             // enabled list — and every extensible match used to fall through to
             // the parser's match-everything default, which made the negation
             // reject every user on the page.
-            QStringList candidates = splitAttributeValues(attributeValue(o, attr));
+            QStringList candidates = splitAttributeValuesFor(attr, attributeValue(o, attr));
             if (dnAttributes) {
                 const QStringList rdns = o.id.split(QLatin1Char(','), Qt::SkipEmptyParts);
                 for (const QString &rdn : rdns) {
@@ -524,7 +534,7 @@ Pred parseFilter(const QByteArray &d, int &pos) {
             const QString value = attributeValue(o, attr);
             if (value.isEmpty())
                 return false;
-            for (const QString &candidate : splitAttributeValues(value)) {
+            for (const QString &candidate : splitAttributeValuesFor(attr, value)) {
                 bool haveNum = false;
                 bool wantNum = false;
                 const qlonglong have = candidate.trimmed().toLongLong(&haveNum);
@@ -2210,7 +2220,7 @@ int LdapServer::applyModify(const QString &dn, const QList<ModifyChange> &change
         if (isServerOnlyAttribute(change.type))
             return 19; // constraintViolation: password material is server-made
 
-        QStringList values = splitAttributeValues(object.attributes.value(change.type));
+        QStringList values = splitAttributeValuesFor(change.type, object.attributes.value(change.type));
         if (change.operation == 2) {
             values = change.values;
         } else if (change.operation == 0) {
@@ -4021,7 +4031,7 @@ QByteArray LdapServer::makeSearchEntry(int msgId, const DirectoryObject &o,
             continue;
         if (!wanted(it.key()))
             continue;
-        QStringList values = splitAttributeValues(it.value());
+        QStringList values = splitAttributeValuesFor(it.key(), it.value());
         // The rootDSE is a cached object rebuilt only on a write, so the time
         // stamped into it at startup would go stale. RFC 4512 expects
         // currentTime to be the server's clock at the moment of the query, so

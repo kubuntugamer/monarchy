@@ -594,6 +594,8 @@ private:
         return out;
     }
 
+    static constexpr quint32 kMemberAttid = 0x0000001Fu; // member, 2.5.4.31
+
 private slots:
     // The attribute table both DCs measure against: an ATTID names the schema
     // row it reduces from, the way back is case-insensitive, and the oMSyntax
@@ -1728,6 +1730,96 @@ private slots:
         // The destination derives the sequence numbers itself.
         QVERIFY(!user->firstValue.contains(0x00020078u)); // uSNChanged
         QVERIFY(!user->firstValue.contains(0x00020013u)); // uSNCreated
+    }
+
+    // instanceType travels as the object's own stored value, not the fixed 4:
+    // an NC head served as 4 made dbcheck report "wrong instanceType 4 on
+    // DC=..., should be 5" after the Samba pull (Box B 8174271611). A member
+    // value carries the target's SID component beside its GUID, otherwise Samba
+    // stores "<GUID=...>;DN" and dbcheck reports a missing DN SID component.
+    void servesStoredInstanceTypeAndMemberSid()
+    {
+        const QString ncDn = QStringLiteral("DC=corp,DC=example,DC=com");
+        const QString userDn = QStringLiteral("CN=Administrator,CN=Users,%1").arg(ncDn);
+        QList<DirectoryObject> objects = fixture();
+        objects[0].attributes.insert(QStringLiteral("instanceType"), QStringLiteral("5"));
+        objects[1].attributes.insert(QStringLiteral("objectGUID"),
+                                     QStringLiteral("{0f8fad5b-d9cb-469f-a165-70867728950e}"));
+        DirectoryObject group;
+        group.id = QStringLiteral("CN=Domain Admins,CN=Users,%1").arg(ncDn);
+        group.name = QStringLiteral("Domain Admins");
+        group.type = QStringLiteral("Group");
+        group.attributes.insert(QStringLiteral("objectClass"), QStringLiteral("top;group"));
+        group.attributes.insert(QStringLiteral("instanceType"), QStringLiteral("4"));
+        group.members = {userDn};
+        objects.append(group);
+
+        DrsServer server;
+        server.setConfig(config());
+        server.setObjectProvider([objects]() { return objects; });
+        const QByteArray handle = server.handleCall(0, bindRequest()).mid(64, 20);
+        const QByteArray reply = server.handleCall(3, getNcChangesRequest(handle, ncDn));
+
+        Ndr::Reader reader(reply);
+        QVERIFY(reader.skip(148));
+        QString pNcDn;
+        QVERIFY(walkDsName(&reader, &pNcDn));
+        quint32 ignored = 0;
+        for (int i = 0; i < 5; ++i)
+            QVERIFY(reader.u32(&ignored));
+        QVERIFY(reader.skip(16));
+        reader.align(8);
+        quint64 high = 0, last = 0;
+        QVERIFY(reader.u64(&high));
+        QVERIFY(reader.u64(&last));
+        quint32 prefixCount = 0;
+        QVERIFY(reader.u32(&prefixCount));
+        QVector<quint32> lengths;
+        for (quint32 i = 0; i < prefixCount; ++i) {
+            quint32 ndx = 0, length = 0, ref = 0;
+            QVERIFY(reader.u32(&ndx));
+            QVERIFY(reader.u32(&length));
+            QVERIFY(reader.u32(&ref));
+            lengths.append(length);
+        }
+        for (quint32 length : lengths) {
+            quint32 maxCount = 0;
+            QVERIFY(reader.u32(&maxCount));
+            QByteArray oid;
+            QVERIFY(reader.bytes(int(length), &oid));
+        }
+        QList<ChainEntry> entries;
+        QVERIFY(walkChain(&reader, &entries));
+
+        const ChainEntry *domain = nullptr;
+        const ChainEntry *user = nullptr;
+        const ChainEntry *groupEntry = nullptr;
+        for (const ChainEntry &entry : entries) {
+            if (entry.dn == ncDn)
+                domain = &entry;
+            else if (entry.dn == userDn)
+                user = &entry;
+            else if (entry.dn == group.id)
+                groupEntry = &entry;
+        }
+        QVERIFY(domain && user && groupEntry);
+        QCOMPARE(domain->firstValue.value(0x00020001u), packed(5));
+        QCOMPARE(user->firstValue.value(0x00020001u), packed(4)); // absent in the store
+        QCOMPARE(groupEntry->firstValue.value(0x00020001u), packed(4));
+
+        const QByteArray sid = Ndr::sidFromString(QStringLiteral("S-1-5-21-1-2-3-500"));
+        QByteArray sidSlot = sid;
+        while (sidSlot.size() < 28)
+            sidSlot.append('\0');
+        const QByteArray chars = Ndr::utf16le(userDn + QChar(u'\0'));
+        QByteArray expected;
+        appendLe32(expected, quint32(4 + 4 + 16 + 28 + 4 + chars.size()));
+        appendLe32(expected, quint32(sid.size()));
+        expected.append(user->guid);
+        expected.append(sidSlot);
+        appendLe32(expected, quint32(userDn.size()));
+        expected.append(chars);
+        QCOMPARE(groupEntry->firstValue.value(kMemberAttid), expected);
     }
 
     // Samba's object conversion refuses an object whose attribute block is not

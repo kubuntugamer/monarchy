@@ -294,6 +294,7 @@ private slots:
     void servesTheObjectGuidItDerives();
     void publishesTheStoredDomainGuid();
     void anAddKeepsEveryObjectClassValue();
+    void gPLinkIsServedAsOneValue();
 };
 
 // The password policy is the domain object's: minPwdLength, pwdHistoryLength and
@@ -1793,6 +1794,47 @@ void LdapTest::anAddKeepsEveryObjectClassValue()
     QCOMPARE(classes.size(), 2);
     QCOMPARE(classes.value(0), QByteArray("top"));
     QCOMPARE(classes.value(1), QByteArray("server"));
+}
+
+// gPLink is single-valued and its value holds ';' ("[LDAP://...;0]"). Serving it
+// through the generic ';' split returned two values on an LDAP read from DC11
+// (Box B 8174271611); it goes out whole, and so does gPOptions beside it.
+void LdapTest::gPLinkIsServedAsOneValue()
+{
+    const QString domainDn = QStringLiteral("DC=corp,DC=example,DC=com");
+    const QString link = QStringLiteral(
+        "[LDAP://CN={31B2F340-016D-11D2-945F-00C04FB984F9},CN=Policies,CN=System,"
+        "DC=corp,DC=example,DC=com;0]");
+    DirectoryObject domain;
+    domain.id = domainDn;
+    domain.name = QStringLiteral("CORP");
+    domain.kind = ObjectKind::Domain;
+    domain.attributes.insert(QStringLiteral("objectClass"),
+                             QStringLiteral("top;domain;domainDNS"));
+    domain.attributes.insert(QStringLiteral("gPLink"), link);
+    domain.attributes.insert(QStringLiteral("gPOptions"), QStringLiteral("0"));
+
+    LdapServer server;
+    server.setObjects({domain});
+    QVERIFY(server.listen(0));
+
+    QTcpSocket client;
+    client.connectToHost(QHostAddress::LocalHost, server.serverPort());
+    QVERIFY(client.waitForConnected(3000));
+    Reader reader(&client);
+    authenticate(client, reader, domainDn.toUtf8());
+
+    client.write(searchRequest(2, domainDn.toUtf8()));
+    const QByteArray message = reader.next();
+    QVERIFY(!message.isEmpty());
+    QCOMPARE(operationTag(message), 0x64); // searchResEntry
+
+    const QList<QByteArray> links = entryAttribute(message, QByteArray("gPLink"));
+    QCOMPARE(links.size(), 1);
+    QCOMPARE(links.first(), link.toUtf8());
+    const QList<QByteArray> options = entryAttribute(message, QByteArray("gPOptions"));
+    QCOMPARE(options.size(), 1);
+    QCOMPARE(options.first(), QByteArray("0"));
 }
 
 QTEST_MAIN(LdapTest)
