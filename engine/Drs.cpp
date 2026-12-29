@@ -466,9 +466,33 @@ QList<QByteArray> encodeAttributeValues(quint32 attid, const QString &text)
             out.append(bytes);
             break;
         }
-        case 127: // DN: a DSNAME attribute value, not a character string
-            out.append(attributeDsNameBytes(part, objectGuidFor(part)));
+        case 127: // DN syntax: 2.5.5.1 is a DS-DN, 2.5.5.7 a DN-Binary blob
+        {
+            // A DN value (attributeSyntax 2.5.5.1) is stored as its text and
+            // travels as a drsuapi_DsReplicaObjectIdentifier3. A DN-Binary
+            // value (2.5.5.7: wellKnownObjects, otherWellKnownObjects, ...) is
+            // not a DN: the pull keeps its wire blob as hex, because the blob
+            // holds 0x003B code units and lone surrogates, and it goes back
+            // byte for byte with no ';' split and no DN re-encoding (Box B
+            // 8137826009). Hex holds no ';', so a joined list still splits.
+            const QString blob = part.trimmed();
+            bool isHex = !blob.isEmpty() && (blob.size() % 2) == 0;
+            if (isHex) {
+                for (const QChar c : blob) {
+                    if (!((c >= QLatin1Char('0') && c <= QLatin1Char('9'))
+                          || (c >= QLatin1Char('a') && c <= QLatin1Char('f'))
+                          || (c >= QLatin1Char('A') && c <= QLatin1Char('F')))) {
+                        isHex = false;
+                        break;
+                    }
+                }
+            }
+            if (isHex)
+                out.append(QByteArray::fromHex(blob.toLatin1()));
+            else
+                out.append(attributeDsNameBytes(part, objectGuidFor(part)));
             break;
+        }
         default:
             out.append(Ndr::utf16le(part));
             break;

@@ -1547,6 +1547,51 @@ private slots:
         QCOMPARE(pulled, asStored);
     }
 
+    // A syntax-127 value is either a DS-DN (attributeSyntax 2.5.5.1) or a
+    // DN-Binary blob (2.5.5.7: wellKnownObjects, otherWellKnownObjects, ...).
+    // The blob is not text: it carries binary parts with 0x003B code units and
+    // lone surrogates, and fromUtf16 chopped its trailing 0x0000 code units.
+    // It is kept as hex and goes back on the wire byte for byte, with no ';'
+    // split and no DN re-encoding (Box B 8137826009).
+    void aPulledDnBinaryValueKeepsItsBytes()
+    {
+        // Samba 4.24.7 schema_syntax.c DN-BINARY vector for wellKnownObjects.
+        const QByteArray blob = QByteArray::fromHex(
+            "8C00000000000000298C37A81963B345B2166A3108452D6C0000000000000000"
+            "00000000000000000000000000000000000000002900000043004E003D005500"
+            "73006500720073002C00440043003D00610064002C00440043003D0072007500"
+            "740068002C00440043003D00610062006100720074006C00650074002C004400"
+            "43003D006E0065007400000014000000A9D1CA15768811D1ADED00C04FD8D5CD");
+        QCOMPARE(blob.size(), 160);
+        const quint32 wellKnownObjects = 0x0009026Au;
+        const QString stored = DrsWire::attributeValueText(wellKnownObjects, blob);
+        QCOMPARE(stored, QString::fromLatin1(blob.toHex()));
+        QCOMPARE(Drs::attributeValueBytes(wellKnownObjects, stored),
+                 QList<QByteArray>() << blob);
+
+        // Two values joined by ';' stay two values: hex holds no ';'.
+        const QByteArray second = QByteArray::fromHex("0400000000000000");
+        const QString joined = stored + QLatin1Char(';')
+                               + QString::fromLatin1(second.toHex());
+        QCOMPARE(Drs::attributeValueBytes(wellKnownObjects, joined),
+                 (QList<QByteArray>() << blob << second));
+
+        // A DS-DN value is still read as its DN text and re-encoded as a
+        // drsuapi_DsReplicaObjectIdentifier3.
+        const QString dn = QStringLiteral("CN=Person,CN=Schema,CN=Configuration,DC=corp,DC=example,DC=com");
+        const QByteArray chars = Ndr::utf16le(dn + QLatin1Char('\0'));
+        QByteArray dsName;
+        appendU32(dsName, quint32(4 + 4 + 16 + 28 + 4 + chars.size()));
+        appendU32(dsName, 0u);
+        dsName.append(QByteArray(16 + 28, '\0'));
+        appendU32(dsName, quint32(dn.size()));
+        dsName.append(chars);
+        QCOMPARE(DrsWire::attributeValueText(0x0009030Eu, dsName), dn);
+        const QList<QByteArray> wire = Drs::attributeValueBytes(0x0009030Eu, dn);
+        QCOMPARE(wire.size(), 1);
+        QVERIFY(wire.first().endsWith(chars));
+    }
+
     void aPullAgentConvergesTwoStores()
     {
         SharedObjects shared;

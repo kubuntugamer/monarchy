@@ -712,10 +712,17 @@ QString valueText(quint32 attid, const QByteArray &bytes)
     }
     case 24: // time: seconds since 1601, not 100-ns ticks
         return drsTimeToIso(bytes);
-    case 127: // DN: a DSNAME blob, the same shape member travels in
+    case 127: // DN syntax: 2.5.5.1 is a DN, 2.5.5.7 a DN-Binary blob
     {
         const QString dn = dsNameValueToDn(bytes);
-        return dn.isEmpty() ? fromUtf16(bytes) : dn;
+        if (!dn.isEmpty())
+            return dn;
+        // A DN-Binary blob (wellKnownObjects, otherWellKnownObjects, ...) is
+        // not text: keep its exact wire bytes as hex. Reading it with
+        // fromUtf16 chopped trailing 0x0000 code units, and the blob's own
+        // 0x003B code units collided with the ';' that joins a list of values
+        // (Box B 8137826009).
+        return QString::fromLatin1(bytes.toHex());
     }
     case 6: // OID string: the wire carries the four-byte ATTID, not the text
     {
