@@ -241,9 +241,13 @@ QByteArray Session::reply(const QByteArray &request, quint32 status, const QByte
     // carried no session of its own (UID 0), and looking only at the request
     // found none and numbered nothing.
     const quint16 replyUid = uid >= 0 ? quint16(uid) : readLe16(request, 28);
-    SessionState *session = sessionState(replyUid);
-    const bool signedReply = sign && m_signingActive && session
-                             && session->authenticated && !session->key.isEmpty();
+    // Once the connection signs, every reply on it signs with the connection's
+    // key, including the answers that open a second session on the same
+    // connection: a Windows 2000 redirector signs that SessionSetupAndX with
+    // the machine session's key and hung up 72 us after an unsigned challenge
+    // reply, its bytes otherwise identical to the standalone one it accepted.
+    const bool connectionSigning = !m_signingKey.isEmpty();
+    const bool signedReply = sign && connectionSigning;
     putLe16(out, quint16((readLe16(request, 10) & ~0x0004) | (signedReply ? 0x0004 : 0)));
     putLe16(out, 0);  // PID high
     out.append(QByteArray(8, '\0')); // signature, filled in below
@@ -264,24 +268,22 @@ QByteArray Session::reply(const QByteArray &request, quint32 status, const QByte
     // signature the client is about to verify.
     if (signedReply) {
         QByteArray sequence;
-        putLe32(sequence, session->signingSeq++);
+        putLe32(sequence, m_signingSeq++);
         sequence.append(QByteArray(4, '\0'));
         out.replace(14, 8, sequence);
-        QByteArray macInput = session->key;
+        QByteArray macInput = m_signingKey;
         macInput.append(out);
         const QByteArray digest = QCryptographicHash::hash(macInput, QCryptographicHash::Md5);
         out.replace(14, 8, digest.left(8));
-    } else if (session && session->authenticated && !session->key.isEmpty()) {
-        // A message without a MAC still occupies its number. The session setup
-        // answer hands out the key and is deliberately sent unsigned, but the
-        // setup exchange is numbered all the same — the request took the number
-        // before it and this answer takes the next one — so the client's first
-        // post-setup message is 2. Skipping this bump left the two sides one
-        // apart, and a Windows 2000 member's tree connect was refused for a
-        // signature computed over the number this side had not reached
-        // (Samba's server lands in the same place: smb1_signing_activate sets
-        // its counter to 2).
-        ++session->signingSeq;
+    } else if (connectionSigning) {
+        // The answer that turns signing on hands out the key and is
+        // deliberately sent unsigned — a Windows 2000 member hung up on a
+        // signed one — but the setup exchange is numbered all the same: the
+        // request took the number before it and this answer takes the next one,
+        // so the client's first signed message is 2. Skipping this bump left
+        // the two sides one apart (Samba's smb1_signing_activate sets its
+        // counter to 2 the same way).
+        ++m_signingSeq;
     }
     return nbtFrame(out);
 }
@@ -297,7 +299,7 @@ QByteArray Session::unsupportedReply(const QByteArray &message)
 bool Session::signatureValid(const QByteArray &message, quint32 sequence,
                              const QByteArray &key) const
 {
-    if (key.isEmpty() || !(readLe16(message, 10) & 0x0004))
+    if (key.isEmpty())
         return true;
     // The client's own counter is not trusted; the number this side expects is
     // put in the field and the MAC is recomputed, so a replayed or reordered
@@ -328,19 +330,34 @@ QByteArray Session::feed(const QByteArray &message, int chainDepth)
     // they carried, so the flag promised integrity the endpoint did not give.
     if (header.flags2 & 0x0004)
         m_signingActive = true;
-    // Only a request a session can be checked against is verified. A session
-    // setup that names no session — every one that opens a new one — carries no
-    // signature and has no key yet, so demanding one refused the very request
-    // Windows 2000 opens its user session with after the machine's channel.
-    SessionState *requestSession = sessionState(header.uid);
-    if (requestSession && !requestSession->key.isEmpty() && (header.flags2 & 0x0004)) {
-        if (!signatureValid(message, requestSession->signingSeq, requestSession->key)) {
+    // A client may announce signing only after a session that already has a key
+    // was established — a Kerberos session setup carries no signing intent, the
+    // first signed tree connect does. Turn connection signing on with that
+    // session's key; its first signed message is numbered 2.
+    if (m_signingActive && m_signingKey.isEmpty()) {
+        if (SessionState *active = sessionState(header.uid)) {
+            if (active->authenticated && !active->key.isEmpty()) {
+                m_signingKey = active->key;
+                m_signingSeq = 2;
+            }
+        }
+    }
+    // Once signing is on, every request on the connection is checked under the
+    // connection's key — a session setup that opens a second session included.
+    // Windows 2000 signs its user session setup with the machine session's key
+    // and expects the challenge and accept answers signed the same way; a
+    // request without the signature bit on a signing connection is refused.
+    if (!m_signingKey.isEmpty()) {
+        if (!signatureValid(message, m_signingSeq, m_signingKey)) {
             if (m_notifier)
                 m_notifier(QStringLiteral("SMB1 cmd %1 refused: bad signature")
                                .arg(header.command));
+            // The reply takes the number after the refused request, so the
+            // client's next signed request keeps one sequence with this side.
+            ++m_signingSeq;
             return reply(message, kStatusAccessDenied, QByteArray(), QByteArray());
         }
-        ++requestSession->signingSeq;
+        ++m_signingSeq;
     }
 
     QByteArray answer;
@@ -446,17 +463,14 @@ QByteArray Session::feed(const QByteArray &message, int chainDepth)
 
 void Session::resign(QByteArray &reply)
 {
-    if (reply.size() < 32 || !(readLe16(reply, 10) & 0x0004))
-        return;
-    SessionState *session = sessionState(readLe16(reply, 28));
-    if (!session || session->key.isEmpty())
+    if (reply.size() < 32 || !(readLe16(reply, 10) & 0x0004) || m_signingKey.isEmpty())
         return;
     // The sequence number stays in the field; only the MAC over the edited
     // words is recomputed, so the client's counter is unaffected.
     const QByteArray sequence = reply.mid(14, 4) + QByteArray(4, '\0');
     QByteArray zeroed = reply;
     zeroed.replace(14, 8, sequence);
-    QByteArray macInput = session->key;
+    QByteArray macInput = m_signingKey;
     macInput.append(zeroed);
     reply.replace(14, 8, QCryptographicHash::hash(macInput, QCryptographicHash::Md5).left(8));
 }
@@ -521,6 +535,13 @@ QByteArray Session::negotiate(const QByteArray &message)
 QByteArray Session::sessionSetup(const QByteArray &message)
 {
     const Header header = parseHeader(message);
+    // Whether the connection was already signing when this exchange began. The
+    // session setup that turns signing on (the first authenticated one) still
+    // answers unsigned, since that answer is what hands out the key; any setup
+    // after it on the same connection is answered signed like every other
+    // message, because Windows 2000 checks those replies with the key it got
+    // from the machine session.
+    const bool connectionWasSigning = !m_signingKey.isEmpty();
     // A request that names a session this connection does not have opens a new
     // one and is given a UID of its own. Two sessions on one connection is not
     // an edge case: it is every Windows member's logon, where the machine's
@@ -622,6 +643,8 @@ QByteArray Session::sessionSetup(const QByteArray &message)
                                ? request.user
                                : request.domain + QLatin1Char('\\') + request.user;
             legacyStatus = kStatusSuccess;
+            if (m_signingActive && m_signingKey.isEmpty())
+                m_signingKey = session.key;
             if (m_notifier)
                 m_notifier(QStringLiteral("SMB1 logon %1").arg(session.user));
         }
@@ -641,7 +664,7 @@ QByteArray Session::sessionSetup(const QByteArray &message)
                            .arg(request.lmResponse.size())
                            .arg(request.ntResponse.size()));
         }
-        return reply(message, legacyStatus, words, data, sessionUid, -1, false);
+        return reply(message, legacyStatus, words, data, sessionUid, -1, connectionWasSigning);
     }
 
     const int type = Ntlm::messageType(Ntlm::embeddedToken(token));
@@ -698,6 +721,8 @@ QByteArray Session::sessionSetup(const QByteArray &message)
             replyToken = spnegoWrapped ? Gss::spnegoResponse(0, kNtlmMech, QByteArray())
                                        : QByteArray();
             action = 0;
+            if (m_signingActive && m_signingKey.isEmpty())
+                m_signingKey = session.key;
             if (m_notifier)
                 m_notifier(QStringLiteral("SMB1 logon %1").arg(session.user));
         } else {
@@ -744,6 +769,8 @@ QByteArray Session::sessionSetup(const QByteArray &message)
             session.key = context.key;
             replyToken = Gss::spnegoResponse(0, QString(), context.replyToken);
             status = kStatusSuccess;
+            if (m_signingActive && m_signingKey.isEmpty())
+                m_signingKey = session.key;
             if (m_notifier)
                 m_notifier(QStringLiteral("SMB1 logon %1 (kerberos)").arg(session.user));
         } else {
@@ -816,13 +843,14 @@ QByteArray Session::sessionSetup(const QByteArray &message)
     if (m_notifier)
         m_notifier(QStringLiteral("SMB1 session setup type %1").arg(type));
     // The UID is assigned here and has to be in the header the signature covers.
-    // The signature itself is not on this reply: it is the message that gives
+    // The reply that starts signing is unsigned: it is the message that gives
     // the session its key, and Samba's server answers it before it turns
-    // signing on for the session. Measured: a Windows 2000 member's session
-    // setup was answered signed and the guest hung up without a tree connect,
-    // where the same exchange answered unsigned is what every other client here
-    // accepts.
-    return reply(message, status, words, data, sessionUid, -1, false);
+    // signing on. Measured: a Windows 2000 member's session setup was answered
+    // signed and the guest hung up without a tree connect, where the same
+    // exchange answered unsigned is what every other client here accepts. Once
+    // the connection is signing, a later session setup's answers are signed with
+    // the connection key, which `reply` does when `connectionWasSigning` is set.
+    return reply(message, status, words, data, sessionUid, -1, connectionWasSigning);
 }
 
 QByteArray Session::treeConnect(const QByteArray &message)

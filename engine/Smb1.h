@@ -203,14 +203,6 @@ private:
         QString user;
         QByteArray challenge;
         QByteArray key;
-        // One counter for both directions: MS-CIFS numbers each message in one
-        // sequence, so the reply to a request carries the number after it. The
-        // setup exchange takes the first two numbers, the request one before
-        // this session existed and the answer one this side still spends even
-        // when it carries no MAC, which leaves a freshly set-up session at 2 —
-        // where Samba's server puts its own counter (smb1_signing_activate) and
-        // where a Windows 2000 member signed its first tree connect.
-        quint32 signingSeq = 1;
     };
     SessionState *sessionState(quint16 uid);
     const SessionState *sessionState(quint16 uid) const;
@@ -220,6 +212,19 @@ private:
     // that before it has a key to sign with, so the flag is intent: replies
     // are signed only for a session that asked for it.
     mutable bool m_signingActive = false;
+    // SMB1 signing belongs to the connection once the first authenticated
+    // session turns it on, not to each session separately: Samba's smbd keeps
+    // one signing key and one sequence per connection (smb1_srv_set_signing),
+    // and a Windows 2000 redirector signs the second SessionSetupAndX it sends
+    // on a connection — the user's session after the machine's Kerberos
+    // channel — with that key and drops the connection when the answer is not
+    // signed. `m_signingKey` is the signing key of the session that turned
+    // signing on; `m_signingSeq` numbers the messages on the connection (the
+    // request and answer of the establishing setup take 0 and 1, so the first
+    // signed message is 2). Each session keeps its own `key` for the pipes
+    // opened under it.
+    QByteArray m_signingKey;
+    mutable quint32 m_signingSeq = 1;
     bool m_unicode = false;
 
     // A directory search an SMB1 client is walking. The matches are resolved on

@@ -575,6 +575,7 @@ private slots:
     void signsAndVerifiesASignedSession();
     void signsAPreExtendedSecuritySessionTheWayTheClientKeysIt();
     void servesTwoSessionsOnOneConnection();
+    void signsASecondSessionSetupOnASignedConnection();
     void givesTwoConnectionsDistinctTreeIds();
 
 private:
@@ -1627,12 +1628,13 @@ void Smb1Test::signsAndVerifiesASignedSession()
     forged[24] = char(0x77); // a TID the signature above never covered
     QCOMPARE(statusOf(session.feed(forged)), Smb1::kStatusAccessDenied);
 
-    // Once the connection is signing, its replies stay signed: the sequence
-    // belongs to the session, not to the message.
-    const QByteArray afterForgery =
-        session.feed(treeConnectMessage(QStringLiteral("\\\\dc1\\SYSVOL")));
+    // The refused request still takes its number and the refusal takes the next
+    // one (seq 5), so the client's next signed request is seq 6 and its reply is
+    // seq 7. Once the connection is signing, its replies stay signed.
+    const QByteArray afterForgery = session.feed(signedMessage(
+        treeConnectMessage(QStringLiteral("\\\\dc1\\SYSVOL")), key, 6));
     QCOMPARE(statusOf(afterForgery), quint32(0));
-    QVERIFY(signatureMatches(afterForgery, key, 5));
+    QVERIFY(signatureMatches(afterForgery, key, 7));
 
     // A session that never signalled intent — Windows 2000 with no signing
     // policy — is served too, and its replies claim no signature.
@@ -1661,8 +1663,8 @@ void Smb1Test::signsAndVerifiesASignedSession()
 // machine's Kerberos channel and then the user's. One set of members keyed by
 // the connection handed the user's session the machine's UID and refused the
 // request that opened it as a bad signature, because the key on the connection
-// belonged to the other session. Each session now has its own UID, key and
-// counter, and a logoff closes only what it opened.
+// belonged to the other session. Each session now has its own UID and key, and
+// a logoff closes only what it opened.
 void Smb1Test::servesTwoSessionsOnOneConnection()
 {
     QScopedPointer<Smb1::Session> session(plainSession());
@@ -1766,6 +1768,91 @@ void Smb1Test::givesTwoConnectionsDistinctTreeIds()
     const quint16 sysvol = tidOf(sysvolReply);
     const quint16 netlogon = tidOf(netlogonReply);
     QVERIFY2(sysvol != netlogon, "two SMB1 connections were handed the same TID");
+}
+
+// Measured against a Windows 2000 member: its redirector opened the user's
+// NTLM session on the connection that already carried the machine's signed
+// Kerberos session (after the IPC$ tree connect), signed that SessionSetupAndX
+// with the machine session's key, and dropped the TCP connection 72 us after
+// an unsigned challenge reply. SMB1 signing belongs to the connection once the
+// first authenticated session turns it on (Samba's smb1_srv_set_signing keeps
+// one key and counter per connection), so the challenge, the accept and the
+// user's tree connect are all signed and checked with the connection key and
+// counter, not the new session's own key.
+void Smb1Test::signsASecondSessionSetupOnASignedConnection()
+{
+    const QByteArray machineKey = QByteArray::fromHex("00112233445566778899aabbccddeeff");
+    const QByteArray userKey = QByteArray::fromHex("ffeeddccbbaa99887766554433221100");
+    QHash<QString, QString> shares;
+    shares.insert(QStringLiteral("sysvol"), m_root.path());
+    Smb1::Session session(
+        QHash<QString, RpcServer *>(),
+        [&machineKey, &userKey](const Rpc::AuthRequest &request, Ntlm::SessionKeys *keys) {
+            *keys = Ntlm::SessionKeys();
+            keys->sessionBaseKey =
+                request.user.compare(QStringLiteral("alice"), Qt::CaseInsensitive) == 0
+                    ? userKey
+                    : machineKey;
+            return true;
+        },
+        QStringLiteral("MONARCHY"), QStringLiteral("DC1"),
+        QStringLiteral("monarchy.test"), shares);
+
+    QByteArray type1("NTLMSSP", 7);
+    type1.append(char(0));
+    putLe32(type1, 1);              // NEGOTIATE
+    putLe32(type1, 0x00008201u);    // UNICODE | NTLM
+
+    session.feed(negotiateMessage());
+
+    // The machine's channel announces signing on its setup (no MAC yet: it has
+    // no key) and its accept reply turns signing on, unsigned.
+    QByteArray machineType1 = sessionSetupMessage(type1);
+    machineType1[10] = char(readLe16(machineType1, 10) | 0x0004);
+    const QByteArray machineChallenge = session.feed(machineType1);
+    QCOMPARE(statusOf(machineChallenge), Smb1::kStatusMoreProcessingRequired);
+    const quint16 machineUid = readLe16(payloadOf(machineChallenge), 28);
+    QByteArray machineType3 = sessionSetupMessage(
+        authenticateToken(QStringLiteral("neuralbode0$"), QStringLiteral("MONARCHY")));
+    machineType3[10] = char(readLe16(machineType3, 10) | 0x0004);
+    const QByteArray machineAccept = session.feed(machineType3);
+    QCOMPARE(statusOf(machineAccept), quint32(0));
+    QCOMPARE(readLe16(payloadOf(machineAccept), 10) & 0x0004, quint16(0));
+
+    // Tree connect under the machine session, signed at seq 2, answered at 3.
+    const QByteArray ipcReply = session.feed(signedMessage(withUid(
+        treeConnectMessage(QStringLiteral("\\\\dc1\\IPC$")), machineUid), machineKey, 2));
+    QCOMPARE(statusOf(ipcReply), quint32(0));
+    QVERIFY(signatureMatches(ipcReply, machineKey, 3));
+
+    // The user's session opens with UID 0 on the same connection, signed with
+    // the connection's key at seq 4; the challenge answer must be signed too,
+    // at seq 5, and hand out a UID of its own.
+    const QByteArray userChallenge = session.feed(signedMessage(
+        sessionSetupMessage(type1), machineKey, 4));
+    QCOMPARE(statusOf(userChallenge), Smb1::kStatusMoreProcessingRequired);
+    QVERIFY2(signatureMatches(userChallenge, machineKey, 5),
+             "the challenge for a second session on a signed connection is not signed");
+    const quint16 userUid = readLe16(payloadOf(userChallenge), 28);
+    QVERIFY(userUid != 0);
+    QVERIFY(userUid != machineUid);
+
+    // Its type 3 (seq 6) and accept (seq 7) are signed with the connection key,
+    // not the new session's own key.
+    const QByteArray userAccept = session.feed(signedMessage(withUid(
+        sessionSetupMessage(authenticateToken(QStringLiteral("alice"),
+                                              QStringLiteral("MONARCHY"))),
+        userUid), machineKey, 6));
+    QCOMPARE(statusOf(userAccept), quint32(0));
+    QVERIFY2(signatureMatches(userAccept, machineKey, 7),
+             "the accept for a second session on a signed connection is not signed");
+
+    // The user's first ordinary request is checked with the connection key.
+    const QByteArray userTree = session.feed(signedMessage(withUid(
+        treeConnectMessage(QStringLiteral("\\\\dc1\\SYSVOL")), userUid), machineKey, 8));
+    QCOMPARE(statusOf(userTree), quint32(0));
+    QVERIFY2(signatureMatches(userTree, machineKey, 9),
+             "the reply to a second session's tree connect is not signed with the connection key");
 }
 
 QTEST_GUILESS_MAIN(Smb1Test)
