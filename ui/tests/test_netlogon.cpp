@@ -303,10 +303,13 @@ QByteArray uniqueString(const QString &text, quint32 referent)
     return out;
 }
 
+// MS-NRPC 3.1.4.4.5: the client ciphers the 512-byte buffer and the 4-byte
+// Length in one RC4 stream, as Windows 2000 does and Samba's
+// samr_CryptPassword data[516] reads it.
 QByteArray passwordSetRequest(const QString &account, const QString &computer,
                               const QByteArray &credential, quint32 timestamp,
-                              const QByteArray &cipherText, quint32 length,
-                              quint16 channelType = 2) // SEC_CHAN_WKSTA
+                              const QByteArray &sessionKey, const QByteArray &plain512,
+                              quint32 length, quint16 channelType = 2) // SEC_CHAN_WKSTA
 {
     QByteArray stub;
     appendLe32(stub, 0); // NULL server_name
@@ -316,8 +319,9 @@ QByteArray passwordSetRequest(const QString &account, const QString &computer,
     appendStringArray(stub, computer);
     stub.append(credential);
     appendLe32(stub, timestamp);
-    stub.append(cipherText);
-    appendLe32(stub, length);
+    QByteArray block = plain512;
+    appendLe32(block, length);
+    stub.append(Krb5::rc4(sessionKey, block));
     return stub;
 }
 
@@ -1701,7 +1705,7 @@ void NetlogonTest::passwordSet2WritesTheMachineHash()
         passwordSetRequest(QStringLiteral("DC1$"), QStringLiteral("DC1"),
                            nextCredential(channel.seed, timestamp, channel.sessionKey, channel.flags,
                                           false),
-                           timestamp, Krb5::rc4(channel.sessionKey, plain),
+                           timestamp, channel.sessionKey, plain,
                            quint32(password.size())));
     QCOMPARE(reply.size(), 16);
     QCOMPARE(readLe32(reply, 8), timestamp);
@@ -1778,7 +1782,7 @@ void NetlogonTest::oneChannelStepsAcrossBothNames()
         passwordSetRequest(QStringLiteral("DC1$"), QStringLiteral("DC1"),
                            nextCredential(seed, passwordTimestamp, channel.sessionKey,
                                           channel.flags, false),
-                           passwordTimestamp, Krb5::rc4(channel.sessionKey, plain),
+                           passwordTimestamp, channel.sessionKey, plain,
                            quint32(password.size())));
     QCOMPARE(passwordReply.size(), 16);
     QCOMPARE(readLe32(passwordReply, 8), passwordTimestamp);
@@ -1969,7 +1973,7 @@ void NetlogonTest::trustPasswordSet2RotatesTheIncomingSecret()
         Netlogon::OpServerPasswordSet2,
         passwordSetRequest(QStringLiteral("FABRIKAM$"), QStringLiteral("PARTNERDC"),
                            nextCredential(seed, timestamp, sessionKey, flags, false), timestamp,
-                           Krb5::rc4(sessionKey, plain), quint32(password.size()), 3));
+                           sessionKey, plain, quint32(password.size()), 3));
     QCOMPARE(reply.size(), 16);
     QCOMPARE(readLe32(reply, 8), timestamp);
     QCOMPARE(readLe32(reply, 12), quint32(0));

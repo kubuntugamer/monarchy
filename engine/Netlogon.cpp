@@ -1292,12 +1292,16 @@ QByteArray NetlogonServer::serverPasswordSet2(const QByteArray &stub)
     quint32 timestamp = 0;
     if (!reader.bytes(8, &credential) || !reader.u32(&timestamp))
         return statusOnly(kStatusInvalidParameter);
+    // MS-NRPC 3.1.4.4.5: the client ciphers the whole NL_TRUST_PASSWORD, the
+    // 512-byte buffer and the 4-byte Length in one RC4 stream. Windows 2000
+    // does this and Samba reads it the same way (samr_CryptPassword data[516]).
     QByteArray cipherText;
-    if (!reader.bytes(512, &cipherText))
+    if (!reader.bytes(516, &cipherText))
         return statusOnly(kStatusInvalidParameter);
-    quint32 length = 0;
-    if (!reader.u32(&length))
-        return statusOnly(kStatusInvalidParameter);
+    const quint32 wireLength = quint32(quint8(cipherText.at(512)))
+                               | (quint32(quint8(cipherText.at(513))) << 8)
+                               | (quint32(quint8(cipherText.at(514))) << 16)
+                               | (quint32(quint8(cipherText.at(515))) << 24);
     Q_UNUSED(serverName)
     Q_UNUSED(channelType)
 
@@ -1311,9 +1315,15 @@ QByteArray NetlogonServer::serverPasswordSet2(const QByteArray &stub)
     // MS-NRPC 3.1.4.4.5: the 512-byte buffer is the new password, UTF-16LE and
     // right-justified against its length, ciphered with the channel's session
     // key. Only the hash of it is ever stored.
-    if (length == 0 || length > 512 || length % 2 != 0)
-        return statusOnly(kStatusWrongPassword);
     const QByteArray plain = Krb5::rc4(channel->sessionKey, cipherText);
+    const quint32 length = quint32(quint8(plain.at(512)))
+                           | (quint32(quint8(plain.at(513))) << 8)
+                           | (quint32(quint8(plain.at(514))) << 16)
+                           | (quint32(quint8(plain.at(515))) << 24);
+    // A clear Length would leave it equal to the wire word; Samba refuses it
+    // the same way ("Length field not encrypted").
+    if (length == wireLength || length == 0 || length > 512 || length % 2 != 0)
+        return statusOnly(kStatusWrongPassword);
     QByteArray passwordBytes = plain.mid(512 - int(length), int(length));
     // Trim the UTF-16 terminator a code unit at a time. Chopping single bytes
     // would also eat the zero high byte of a final ASCII character, so
