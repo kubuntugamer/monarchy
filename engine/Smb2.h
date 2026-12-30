@@ -197,6 +197,9 @@ private:
     QString m_domain;
     QString m_serverName;
     QString m_dnsDomain;
+    // One SMB1 TID sequence for every SMB1 connection, so two trees to this
+    // server never carry the same TID at the same time (see Smb1.h).
+    quint16 m_nextSmb1Tree = 0x100;
 };
 
 #endif // SMB2_H

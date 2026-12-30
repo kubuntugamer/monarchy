@@ -96,6 +96,17 @@ public:
         m_notifier = std::move(notifier);
     }
 
+    // A Windows 2000 redirector mixes up two tree connections to the same
+    // server that carry the same TID on different TCP connections: it sent a
+    // request for \\minerva\NETLOGON over the \\minerva\SYSVOL connection. The
+    // server hands out one TID sequence across all its connections so that two
+    // live trees never share a TID. Without an allocator a connection numbers
+    // its own trees from 0x100, which is what the tests use.
+    void setTreeIdAllocator(std::function<quint16()> allocator)
+    {
+        m_treeIdAllocator = std::move(allocator);
+    }
+
 private:
     struct OpenFile {
         enum class Kind { Pipe, DiskFile, DiskDirectory };
@@ -223,6 +234,7 @@ private:
     QHash<quint16, Search> m_searches;
 
     quint16 m_nextTree = 0x100;
+    std::function<quint16()> m_treeIdAllocator;
     quint16 m_nextFid = 0x4000;
     QHash<quint16, QString> m_trees;
     // Which session connected each tree, so a logoff closes that session's

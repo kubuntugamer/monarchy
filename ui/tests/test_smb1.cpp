@@ -575,6 +575,7 @@ private slots:
     void signsAndVerifiesASignedSession();
     void signsAPreExtendedSecuritySessionTheWayTheClientKeysIt();
     void servesTwoSessionsOnOneConnection();
+    void givesTwoConnectionsDistinctTreeIds();
 
 private:
     QTemporaryDir m_root;
@@ -1714,6 +1715,57 @@ void Smb1Test::servesTwoSessionsOnOneConnection()
     const QByteArray afterLogoff = session->feed(withUid(
         treeConnectMessage(QStringLiteral("\\\\dc1\\SYSVOL")), machineUid));
     QCOMPARE(statusOf(afterLogoff), quint32(0));
+}
+
+// A Windows 2000 redirector sent a request for \\minerva\NETLOGON over the
+// \\minerva\SYSVOL connection because both trees carried TID 0x0101 on two
+// connections. Two connections to one server must never hand out the same TID.
+void Smb1Test::givesTwoConnectionsDistinctTreeIds()
+{
+    QHash<QString, QString> shares;
+    shares.insert(QStringLiteral("sysvol"), m_root.path());
+    shares.insert(QStringLiteral("netlogon"), m_root.filePath(QStringLiteral("scripts")));
+    const auto openSession = [&shares](quint16 *uid) -> Smb1::Session * {
+        auto *session = new Smb1::Session(
+            QHash<QString, RpcServer *>(),
+            [](const Rpc::AuthRequest &, Ntlm::SessionKeys *keys) {
+                *keys = Ntlm::SessionKeys();
+                return true;
+            },
+            QStringLiteral("MONARCHY"), QStringLiteral("DC1"),
+            QStringLiteral("monarchy.test"), shares);
+        session->feed(negotiateMessage());
+        const QByteArray reply = session->feed(sessionSetupMessage(
+            authenticateToken(QStringLiteral("alice"), QStringLiteral("MONARCHY"))));
+        if (statusOf(reply) != 0) {
+            delete session;
+            return nullptr;
+        }
+        *uid = readLe16(payloadOf(reply), 28);
+        return session;
+    };
+
+    quint16 firstUid = 0;
+    quint16 secondUid = 0;
+    QScopedPointer<Smb1::Session> first(openSession(&firstUid));
+    QScopedPointer<Smb1::Session> second(openSession(&secondUid));
+    QVERIFY2(first, "the first session setup was refused");
+    QVERIFY2(second, "the second session setup was refused");
+
+    quint16 counter = 0x100;
+    const auto allocator = [&counter]() { return ++counter; };
+    first->setTreeIdAllocator(allocator);
+    second->setTreeIdAllocator(allocator);
+
+    const QByteArray sysvolReply = first->feed(withUid(
+        treeConnectMessage(QStringLiteral("\\\\dc1\\SYSVOL")), firstUid));
+    const QByteArray netlogonReply = second->feed(withUid(
+        treeConnectMessage(QStringLiteral("\\\\dc1\\NETLOGON")), secondUid));
+    QCOMPARE(statusOf(sysvolReply), quint32(0));
+    QCOMPARE(statusOf(netlogonReply), quint32(0));
+    const quint16 sysvol = tidOf(sysvolReply);
+    const quint16 netlogon = tidOf(netlogonReply);
+    QVERIFY2(sysvol != netlogon, "two SMB1 connections were handed the same TID");
 }
 
 QTEST_GUILESS_MAIN(Smb1Test)

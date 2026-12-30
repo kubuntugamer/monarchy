@@ -501,6 +501,12 @@ QByteArray Smb2Server::handleSmb1(Connection *connection, const QByteArray &mess
         connection->smb1->setKerberosAcceptor(m_kerberosAcceptor);
         connection->smb1->setNotifier(
             [this](const QString &operation) { emit requestReceived(operation); });
+        connection->smb1->setTreeIdAllocator([this]() {
+            quint16 tid = ++m_nextSmb1Tree;
+            if (tid == 0)
+                tid = ++m_nextSmb1Tree;
+            return tid;
+        });
     }
     return connection->smb1->feed(message);
 }

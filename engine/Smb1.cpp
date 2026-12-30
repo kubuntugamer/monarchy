@@ -851,7 +851,7 @@ QByteArray Session::treeConnect(const QByteArray &message)
         return reply(message, kStatusAccessDenied, QByteArray(), QByteArray());
     }
 
-    const quint16 tid = ++m_nextTree;
+    const quint16 tid = m_treeIdAllocator ? m_treeIdAllocator() : ++m_nextTree;
     m_trees.insert(tid, share);
     m_treeSession.insert(tid, header.uid);
     if (m_notifier)
