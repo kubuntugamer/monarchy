@@ -9,6 +9,7 @@
 #include <QList>
 #include <QObject>
 #include <QString>
+#include <functional>
 
 #include "Rpc.h"
 
@@ -26,7 +27,9 @@ enum Opnum : quint16 {
     OpNetrShareEnum = 15,
     // The same call with a sticky handle: Samba's rpcclient asks this one for
     // `netshareenum`, which is the client the gap was measured with.
-    OpNetrShareEnumSticky = 36
+    OpNetrShareEnumSticky = 36,
+    // `net time \\server` asks this one for the server's clock.
+    OpNetrRemoteTOD = 28
 };
 
 // SHARE_TYPE_* (MS-SRVS 2.2.2.4).
@@ -61,6 +64,10 @@ public:
     void setShares(const QList<Srvsvc::Share> &shares) { m_shares = shares; }
     QList<Srvsvc::Share> shares() const { return m_shares; }
 
+    // The clock NetrRemoteTOD reports, in seconds since the Unix epoch. The
+    // default is the host clock; the tests pin a fixed second.
+    void setClock(std::function<qint64()> clock) { m_clock = std::move(clock); }
+
     // The same authenticator SAMR, LSAD and DRSR answer behind: a client that
     // binds over ncacn_ip_tcp authenticates with NTLMSSP, while a client that
     // reaches \pipe\srvsvc through an authenticated SMB session carries that
@@ -84,6 +91,7 @@ private:
 
     RpcServer *m_rpc = nullptr;
     QList<Srvsvc::Share> m_shares;
+    std::function<qint64()> m_clock;
 };
 
 #endif // SRVSVC_H

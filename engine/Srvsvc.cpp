@@ -5,6 +5,9 @@
 
 #include "Ndr.h"
 
+#include <QDateTime>
+#include <ctime>
+
 namespace {
 
 // Windows error codes MS-SRVS returns in place of a container.
@@ -148,6 +151,41 @@ QByteArray statusOnly(quint32 status)
     return out;
 }
 
+// netr_RemoteTOD's reply as Samba's NDR encoder lays it out: one referent for
+// the out pointer, then the twelve fields of srvsvc_NetRemoteTODInfo inline,
+// then the status. That is 56 bytes: referent, 48 bytes of fields, status.
+//
+// The fields follow Samba's _srvsvc_NetRemoteTOD: the calendar fields come
+// from gmtime of the epoch seconds, elapsed is the epoch seconds themselves,
+// msecs and hunds are zero, tinterval is 10000, and timezone is the UTC offset
+// in minutes west of UTC (negative east of it), which is what Samba reports.
+QByteArray remoteTodReply(qint64 unixSeconds)
+{
+    const time_t stamp = time_t(unixSeconds);
+    struct tm utc {};
+    gmtime_r(&stamp, &utc);
+    struct tm local {};
+    localtime_r(&stamp, &local);
+    const qint32 timezone = qint32(-local.tm_gmtoff / 60);
+
+    QByteArray out;
+    putLe32(out, kContainerReferent);
+    putLe32(out, quint32(unixSeconds)); // elapsed
+    putLe32(out, 0);                     // msecs
+    putLe32(out, quint32(utc.tm_hour));
+    putLe32(out, quint32(utc.tm_min));
+    putLe32(out, quint32(utc.tm_sec));
+    putLe32(out, 0);                     // hunds
+    putLe32(out, quint32(timezone));     // timezone, minutes west of UTC
+    putLe32(out, 10000);                 // tinterval
+    putLe32(out, quint32(utc.tm_mday));
+    putLe32(out, quint32(utc.tm_mon + 1));
+    putLe32(out, quint32(1900 + utc.tm_year));
+    putLe32(out, quint32(utc.tm_wday));
+    putLe32(out, kSuccess);
+    return out;
+}
+
 } // namespace
 
 namespace Srvsvc {
@@ -201,6 +239,11 @@ quint16 SrvsvcServer::serverPort() const
 
 QByteArray SrvsvcServer::handleCall(quint16 opnum, const QByteArray &stub)
 {
+    if (opnum == Srvsvc::OpNetrRemoteTOD) {
+        emit requestReceived(QStringLiteral("srvsvc NetrRemoteTOD"));
+        const qint64 now = m_clock ? m_clock() : QDateTime::currentSecsSinceEpoch();
+        return remoteTodReply(now);
+    }
     if (opnum != Srvsvc::OpNetrShareEnum && opnum != Srvsvc::OpNetrShareEnumSticky)
         return statusOnly(kErrorNotSupported);
     return enumerate(stub);

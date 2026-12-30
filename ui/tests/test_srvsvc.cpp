@@ -20,6 +20,7 @@ private slots:
     void level1EmptyShareList();
     void level2MatchesSambaEncoding();
     void levelBeyondTwoIsInvalidLevel();
+    void remoteTodMatchesSambaEncoding();
     void unknownOpnumIsNotSupported();
 
 private:
@@ -115,6 +116,31 @@ void TestSrvsvc::levelBeyondTwoIsInvalidLevel()
     SrvsvcServer server;
     const QByteArray actual = server.handleCall(Srvsvc::OpNetrShareEnum, request(5));
     QCOMPARE(actual, hex("7c000000"));
+}
+
+void TestSrvsvc::remoteTodMatchesSambaEncoding()
+{
+    // Pin the timezone to UTC so the host's offset does not change the answer.
+    qputenv("TZ", "UTC");
+    tzset();
+
+    SrvsvcServer server;
+    server.setClock([] { return qint64(1700000000); });
+
+    // Expected stub packed with samba.dcerpc.srvsvc.NetrRemoteTOD.__ndr_pack_out__
+    // for 2023-11-14 22:13:20 UTC (Tuesday), timezone 0.
+    const QByteArray expected = hex(
+        "00000200" "00f15365" "00000000" "16000000" "0d000000" "14000000"
+        "00000000" "00000000" "10270000" "0e000000" "0b000000" "e7070000"
+        "02000000" "00000000");
+    // The request: a ServerName referent and the deferred string it points to.
+    const QByteArray request = hex(
+        "04000200" "0a000000" "00000000" "0a000000"
+        "6d0069006e0065007200760061000000");
+    const QByteArray actual = server.handleCall(Srvsvc::OpNetrRemoteTOD, request);
+
+    QCOMPARE(actual.size(), expected.size());
+    QCOMPARE(actual.toHex(), expected.toHex());
 }
 
 void TestSrvsvc::unknownOpnumIsNotSupported()
