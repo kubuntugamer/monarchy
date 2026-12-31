@@ -654,13 +654,13 @@ void NetlogonTest::legacySamLogonAuthenticatesSecureChannel()
     const QByteArray reply = server.handleCall(opnum, request);
     QVERIFY2(reply.size() > 24, qPrintable(QStringLiteral("legacy SamLogon returned %1 bytes: %2")
                                                .arg(reply.size()).arg(readLe32(reply, 0), 8, 16, QLatin1Char('0'))));
-    QCOMPARE(readLe32(reply, 0), quint32(0x0002f210u));
+    QCOMPARE(readLe32(reply, 0), quint32(4)); // offset of the authenticator right behind it
     QCOMPARE(reply.mid(4, 8), nextCredential(channelSeed, timestamp, sessionKey, flags, true));
     QCOMPARE(readLe32(reply, 12), timestamp);
     QCOMPARE(readLe16(reply, 16), quint16(3));
     // The validation's referent fills the middle of the stub; the authoritative
     // byte and the status (ExtraFlags, when asked for, between them) end it.
-    QCOMPARE(readLe32(reply, 20), quint32(0x0002f200u));
+    QCOMPARE(readLe32(reply, 20), quint32(24)); // offset of the validation structure
     QCOMPARE(readLe32(reply, int(reply.size()) - 4), quint32(0));
     if (withFlags)
         QCOMPARE(readLe32(reply, int(reply.size()) - 8), quint32(0x00000020u));
@@ -986,11 +986,11 @@ void NetlogonTest::allowsALogonFromAListedWorkstation()
 
     QVERIFY2(reply.size() > 24, qPrintable(QStringLiteral("SamLogon returned %1 bytes")
                                               .arg(reply.size())));
-    QCOMPARE(readLe32(reply, 0), quint32(0x0002f210u));
+    QCOMPARE(readLe32(reply, 0), quint32(4)); // offset of the authenticator right behind it
     // Validation level 3 and its pointer, then the validation, authoritative
     // byte and status at the end.
     QCOMPARE(readLe16(reply, 16), quint16(3));
-    QCOMPARE(readLe32(reply, 20), quint32(0x0002f200u));
+    QCOMPARE(readLe32(reply, 20), quint32(24)); // offset of the validation structure
     QCOMPARE(readLe32(reply, int(reply.size()) - 4), quint32(0));
     QVERIFY(reply.contains(Ndr::utf16le(QStringLiteral("alice"))));
     QVERIFY(logon.wroteBack);
@@ -1102,7 +1102,7 @@ void NetlogonTest::allowsAnAgedPasswordThatNeverExpires()
 
     QVERIFY2(reply.size() > 24, qPrintable(QStringLiteral("SamLogon returned %1 bytes")
                                               .arg(reply.size())));
-    QCOMPARE(readLe32(reply, 0), quint32(0x0002f210u));
+    QCOMPARE(readLe32(reply, 0), quint32(4)); // offset of the authenticator right behind it
     QCOMPARE(readLe32(reply, int(reply.size()) - 4), quint32(0));
     QVERIFY(logon.wroteBack);
 }
@@ -1162,7 +1162,7 @@ void NetlogonTest::interactiveAndServiceLogonClasses()
     QVERIFY2(reply.size() > 24, qPrintable(QStringLiteral("SamLogon returned %1 bytes: %2")
                                                .arg(reply.size())
                                                .arg(readLe32(reply, 0), 8, 16, QLatin1Char('0'))));
-    QCOMPARE(readLe32(reply, 0), quint32(0x0002f210u));
+    QCOMPARE(readLe32(reply, 0), quint32(4)); // offset of the authenticator right behind it
     QCOMPARE(readLe32(reply, 12), timestamp);
     QCOMPARE(readLe16(reply, 16), quint16(3)); // the validation level asked for
     QCOMPARE(readLe32(reply, int(reply.size()) - 4), quint32(0));
@@ -1216,6 +1216,20 @@ void NetlogonTest::logonReplyCarriesAccountFlagsAndProfile()
     QCOMPARE(readLe16(reply, fixed + 72), quint16(QStringLiteral("\\\\DC1\\profiles\\alice").size() * 2));
     QCOMPARE(readLe16(reply, fixed + 80), quint16(QStringLiteral("\\\\DC1\\home\\alice").size() * 2));
     QCOMPARE(readLe16(reply, fixed + 88), quint16(4)); // "H:"
+    // Every referent is the offset of its buffer from the start of the stub, as
+    // a Windows 2000 stub resolves it (base + referent): the conformant array
+    // header sits at the referent and the characters twelve bytes behind it.
+    QCOMPARE(quint32(reply.indexOf(Ndr::utf16le(QStringLiteral("alice")))),
+             readLe32(reply, fixed + 52) + 12);
+    QCOMPARE(quint32(reply.indexOf(Ndr::utf16le(QStringLiteral("logon.cmd")))),
+             readLe32(reply, fixed + 68) + 12);
+    // The logon server's referent lands on its conformant array header too.
+    const quint32 serverAt = readLe32(reply, fixed + 140);
+    QVERIFY(serverAt > 0 && int(serverAt) + 12 < reply.size());
+    // logon_server is an RPC_UNICODE_STRING_LARGE, so its array counts the terminator.
+    QCOMPARE(readLe32(reply, int(serverAt)), quint32(readLe16(reply, fixed + 136) / 2 + 1));
+    QCOMPARE(reply.mid(int(serverAt) + 12, readLe16(reply, fixed + 136)),
+             Ndr::utf16le(QStringLiteral("DC1")));
     QVERIFY(reply.contains(Ndr::utf16le(QStringLiteral("logon.cmd"))));
     QVERIFY(reply.contains(Ndr::utf16le(QStringLiteral("\\\\DC1\\profiles\\alice"))));
     QVERIFY(reply.contains(Ndr::utf16le(QStringLiteral("\\\\DC1\\home\\alice"))));

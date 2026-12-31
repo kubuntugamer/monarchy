@@ -615,12 +615,59 @@ struct SamAnswer {
     QString principalName;
 };
 
-// netr_SamBaseInfo (MS-NRPC 2.2.4.2.3). Every pointer's referent is written in
-// place and its buffer deferred, in referent order, which is the order pidl and
-// impacket both decode.
-void appendSamBase(const SamAnswer &answer, QByteArray &fixed, QByteArray &deferred)
+// One pointer field of the SAM structures: the position of its 4-byte referent
+// in the fixed part and the position of its pointee in the deferred part. The
+// referent written on the wire is the pointee's offset from the start of the
+// stub (MS-RPCE 2.2.10.6), so it can only be filled in once the whole reply is
+// laid out; a Windows 2000 stub resolves base + referent and lands outside the
+// reply on the invented ids this used to carry.
+struct SamLink {
+    int fixedPos = 0;
+    int deferredPos = 0;
+};
+
+struct SamLayout {
+    QByteArray fixed;
+    QByteArray deferred;
+    QList<SamLink> links;
+};
+
+void patchLe32(QByteArray &data, int pos, quint32 value)
 {
-    quint32 referent = 0x0002f000u;
+    if (pos < 0 || pos + 4 > data.size())
+        return;
+    data[pos] = char(value & 0xffu);
+    data[pos + 1] = char((value >> 8) & 0xffu);
+    data[pos + 2] = char((value >> 16) & 0xffu);
+    data[pos + 3] = char((value >> 24) & 0xffu);
+}
+
+// A UNICODE_STRING whose referent is left empty for the reply to fill in.
+void headerStringLinked(SamLayout &layout, const QString &text, bool large)
+{
+    const quint16 length = quint16(text.size() * 2);
+    putLe16(layout.fixed, length);
+    putLe16(layout.fixed, quint16(large ? length + 2 : length));
+    const bool present = !text.isEmpty();
+    const int referentPos = layout.fixed.size();
+    putLe32(layout.fixed, present ? 1u : 0u);
+    if (!present)
+        return;
+    layout.links.append({referentPos, int(layout.deferred.size())});
+    putLe32(layout.deferred, quint32(text.size() + (large ? 1 : 0))); // MaximumCount
+    putLe32(layout.deferred, 0);                                      // Offset
+    putLe32(layout.deferred, quint32(text.size()));                   // ActualCount
+    layout.deferred.append(Ndr::utf16le(text));
+    alignTo(layout.deferred, 4);
+}
+
+// netr_SamBaseInfo (MS-NRPC 2.2.4.2.3). Every pointer's referent is left for
+// the reply to fill in with the offset of the buffer deferred behind the
+// structure, in field order.
+void appendSamBase(const SamAnswer &answer, SamLayout &layout)
+{
+    QByteArray &fixed = layout.fixed;
+    QByteArray &deferred = layout.deferred;
 
     putLe64(fixed, answer.logonTime);
     putLe64(fixed, 0);            // logoff_time
@@ -629,12 +676,12 @@ void appendSamBase(const SamAnswer &answer, QByteArray &fixed, QByteArray &defer
     putLe64(fixed, answer.allowPasswordChange);
     putLe64(fixed, answer.forcePasswordChange);
 
-    headerString(fixed, deferred, answer.account, referent++, false);
-    headerString(fixed, deferred, answer.fullName, referent++, false);
-    headerString(fixed, deferred, answer.logonScript, referent++, false);
-    headerString(fixed, deferred, answer.profilePath, referent++, false);
-    headerString(fixed, deferred, answer.homeDirectory, referent++, false);
-    headerString(fixed, deferred, answer.homeDrive, referent++, false);
+    headerStringLinked(layout, answer.account, false);
+    headerStringLinked(layout, answer.fullName, false);
+    headerStringLinked(layout, answer.logonScript, false);
+    headerStringLinked(layout, answer.profilePath, false);
+    headerStringLinked(layout, answer.homeDirectory, false);
+    headerStringLinked(layout, answer.homeDrive, false);
 
     putLe16(fixed, answer.logonCount);
     putLe16(fixed, answer.badPasswordCount);
@@ -643,8 +690,10 @@ void appendSamBase(const SamAnswer &answer, QByteArray &fixed, QByteArray &defer
 
     // GroupIds points directly to a conformant GROUP_MEMBERSHIP array.
     putLe32(fixed, quint32(answer.groups.size()));
-    putLe32(fixed, answer.groups.isEmpty() ? 0u : referent++);
+    const int groupsReferentPos = fixed.size();
+    putLe32(fixed, answer.groups.isEmpty() ? 0u : 1u);
     if (!answer.groups.isEmpty()) {
+        layout.links.append({groupsReferentPos, int(deferred.size())});
         putLe32(deferred, quint32(answer.groups.size())); // array MaximumCount
         alignTo(deferred, 4);
         for (const auto &group : answer.groups) {
@@ -657,12 +706,15 @@ void appendSamBase(const SamAnswer &answer, QByteArray &fixed, QByteArray &defer
     putLe32(fixed, kUserFlagNtlmv2);   // user_flags
     fixed.append(QByteArray(16, '\0')); // key: all zero, so the client keeps its own
 
-    headerString(fixed, deferred, answer.logonServer, referent++, true);
-    headerString(fixed, deferred, answer.logonDomain, referent++, true);
+    headerStringLinked(layout, answer.logonServer, true);
+    headerStringLinked(layout, answer.logonDomain, true);
 
-    putLe32(fixed, answer.domainSid.isEmpty() ? 0u : referent++);
-    if (!answer.domainSid.isEmpty())
+    const int sidReferentPos = fixed.size();
+    putLe32(fixed, answer.domainSid.isEmpty() ? 0u : 1u);
+    if (!answer.domainSid.isEmpty()) {
+        layout.links.append({sidReferentPos, int(deferred.size())});
         deferred.append(sidArray(answer.domainSid));
+    }
 
     fixed.append(QByteArray(8, '\0')); // LMSessKey
     putLe32(fixed, answer.acctFlags);
@@ -671,48 +723,43 @@ void appendSamBase(const SamAnswer &answer, QByteArray &fixed, QByteArray &defer
     putLe64(fixed, answer.lastFailedLogon);
     putLe32(fixed, answer.failedLogonCount);
     putLe32(fixed, 0); // reserved
+    alignTo(deferred, 4);
 }
 
 // The validation union arm for `validationLevel`, ready to follow its referent.
-QByteArray samValidation(const SamAnswer &answer, quint16 validationLevel,
-                         QByteArray *deferredOut, quint32 *status)
+bool samValidation(const SamAnswer &answer, quint16 validationLevel,
+                   SamLayout *out, quint32 *status)
 {
-    QByteArray fixed;
-    QByteArray deferred;
-    appendSamBase(answer, fixed, deferred);
+    SamLayout layout;
+    appendSamBase(answer, layout);
 
     if (validationLevel == kValidationSamInfo) {
         *status = kStatusSuccess;
-        alignTo(deferred, 4);
-        *deferredOut = deferred;
-        return fixed;
+        *out = layout;
+        return true;
     }
     if (validationLevel != kValidationSamInfo2 && validationLevel != kValidationSamInfo4) {
         *status = kStatusInvalidInfoClass;
-        return {};
+        return false;
     }
 
     // No resource-group SIDs are present; the optional SID-array pointer is NULL.
-    putLe32(fixed, 0); // sidcount
-    putLe32(fixed, 0); // sids referent
+    putLe32(layout.fixed, 0); // sidcount
+    putLe32(layout.fixed, 0); // sids referent
 
     // NDR defers embedded structure pointers in the order they occur in the
     // fixed structure: all base strings and arrays, then the base domain SID,
-    // then these trailing strings. Keep the trailing referents in fixed, but
-    // append their buffers after the base's deferred buffers.
-    QByteArray trailingDeferred;
-    alignTo(deferred, 4);
+    // then these trailing strings.
     if (validationLevel == kValidationSamInfo4) {
-        headerString(fixed, trailingDeferred, answer.dnsDomain, 0x0002f101u, false);
-        headerString(fixed, trailingDeferred, answer.principalName, 0x0002f102u, false);
+        headerStringLinked(layout, answer.dnsDomain, false);
+        headerStringLinked(layout, answer.principalName, false);
         for (int i = 0; i < 20; ++i)
-            putLe32(fixed, 0); // unknown4
+            putLe32(layout.fixed, 0); // unknown4
     }
-    deferred.append(trailingDeferred);
 
     *status = kStatusSuccess;
-    *deferredOut = deferred;
-    return fixed;
+    *out = layout;
+    return true;
 }
 
 // A GUID for the domain, derived from its SID so every answer agrees and a
@@ -1504,7 +1551,7 @@ QByteArray NetlogonServer::samLogon(const QByteArray &stub, bool withAuthenticat
         QByteArray out;
         if (withAuthenticator) {
             const bool echo = returnAuthenticatorPresent && !returnCredential.isEmpty();
-            putLe32(out, echo ? 0x0002f210u : 0u);
+            putLe32(out, echo ? 4u : 0u); // referent: the authenticator right behind it
             if (echo) {
                 out.append(returnCredential);
                 putLe32(out, timestamp);
@@ -1843,15 +1890,13 @@ QByteArray NetlogonServer::samLogon(const QByteArray &stub, bool withAuthenticat
     }
 
     quint32 status = kStatusSuccess;
-    QByteArray validationDeferred;
-    QByteArray validationFixed = samValidation(answer, validationLevel, &validationDeferred,
-                                               &status);
-    if (status != kStatusSuccess)
+    SamLayout validation;
+    if (!samValidation(answer, validationLevel, &validation, &status))
         return refused(status);
 
     QByteArray out;
     if (withAuthenticator) {
-        putLe32(out, returnAuthenticatorPresent ? 0x0002f210u : 0u);
+        putLe32(out, returnAuthenticatorPresent ? 4u : 0u);
         if (returnAuthenticatorPresent) {
             out.append(returnCredential);
             putLe32(out, timestamp);
@@ -1859,12 +1904,16 @@ QByteArray NetlogonServer::samLogon(const QByteArray &stub, bool withAuthenticat
     }
     putLe16(out, validationLevel); // switch_is discriminator for netr_Validation
     alignTo(out, 4);
-    putLe32(out, 0x0002f200u); // NETLOGON_VALIDATION_SAM_INFO2 pointer referent
-    // The union is a single parameter, so its pointer's referent — the SAM_INFO2
-    // fixed part and every deferred string and array it carries — is
-    // marshalled before the fields that follow the union.
-    out.append(validationFixed);
-    out.append(validationDeferred);
+    // The union arm is a [unique] pointer: its referent is the offset of the
+    // structure from the start of the stub, and every pointer inside that
+    // structure names its own deferred buffer the same way.
+    const int validationBase = out.size() + 4;
+    putLe32(out, quint32(validationBase)); // NETLOGON_VALIDATION arm pointer referent
+    const int deferredStart = validationBase + validation.fixed.size();
+    for (const SamLink &link : validation.links)
+        patchLe32(validation.fixed, link.fixedPos, quint32(deferredStart + link.deferredPos));
+    out.append(validation.fixed);
+    out.append(validation.deferred);
     out.append(char(1)); // authoritative
     if (withFlags) {
         alignTo(out, 4);
