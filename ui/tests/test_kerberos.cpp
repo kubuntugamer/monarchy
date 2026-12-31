@@ -556,6 +556,49 @@ bool kinitUser(const QString &principal, const QString &password, QString *error
     return ok;
 }
 
+// The service ticket a workstation's Kerberos runtime asks the KDC for when a
+// user logs on: host/<its own fqdn>. Returned as the DER of the Ticket.
+QByteArray serviceTicket(const QString &server, QString *error)
+{
+    krb5_context context = nullptr;
+    if (krb5_init_context(&context) != 0) {
+        if (error)
+            *error = QStringLiteral("krb5_init_context failed");
+        return {};
+    }
+    QByteArray ticket;
+    krb5_principal serverName = nullptr;
+    krb5_principal clientName = nullptr;
+    krb5_ccache ccache = nullptr;
+    krb5_creds in;
+    memset(&in, 0, sizeof in);
+    krb5_creds *out = nullptr;
+    krb5_error_code code = krb5_parse_name(context, server.toUtf8().constData(), &serverName);
+    if (code == 0)
+        code = krb5_cc_default(context, &ccache);
+    if (code == 0)
+        code = krb5_cc_get_principal(context, ccache, &clientName);
+    if (code == 0) {
+        in.client = clientName;
+        in.server = serverName;
+        in.keyblock.enctype = ENCTYPE_ARCFOUR_HMAC;
+        code = krb5_get_credentials(context, 0, ccache, &in, &out);
+    }
+    if (code == 0) {
+        ticket = QByteArray(reinterpret_cast<const char *>(out->ticket.data), int(out->ticket.length));
+    } else if (error) {
+        *error = krb5Error(context, code);
+    }
+    if (out)
+        krb5_free_creds(context, out);
+    if (ccache)
+        krb5_cc_close(context, ccache);
+    krb5_free_principal(context, clientName);
+    krb5_free_principal(context, serverName);
+    krb5_free_context(context);
+    return ticket;
+}
+
 struct GssClient {
     gss_ctx_id_t context = GSS_C_NO_CONTEXT;
     gss_name_t target = GSS_C_NO_NAME;
@@ -995,6 +1038,7 @@ private slots:
     void pacResignsAcrossSignatureSizes();
     void pacCarriesLoginProfile();
 #ifdef MONARCHY_WITH_KRB5
+    void hostTicketPacCarriesTheLogonProfile();
     void pacVerifiesWithMitKrb5();
     void kerberosBindOverLdap();
     void spnegoKerberosBind();
@@ -1560,6 +1604,103 @@ void KerberosTest::crossRealmTrust()
     QCOMPARE(bind.resultCode, 14); // saslBindInProgress: AP-REQ accepted
 }
 
+// A Windows 2000 interactive domain logon takes the user's logon information —
+// not the groups only — from the PAC of the host/<client fqdn> ticket: the
+// Kerberos runtime hands that ticket to the local LSA. Drive the KDC through
+// AS-REQ and TGS-REQ for host/<dc fqdn>, open the ticket with the machine's key
+// and read the LogonScript the DC put there.
+void KerberosTest::hostTicketPacCarriesTheLogonProfile()
+{
+    Fixture fixture;
+    QVERIFY(fixture.provision());
+
+    const QString adminDn = QStringLiteral("CN=Administrator,CN=Users,%1")
+                                .arg(fixture.provisioned.baseDn);
+    LdapServer::ModifyChange script;
+    script.operation = 2;
+    script.type = QStringLiteral("scriptPath");
+    script.values = QStringList{QStringLiteral("logon.cmd")};
+    QCOMPARE(fixture.server->applyModify(adminDn, {script}), 0);
+    QVERIFY(fixture.startServices());
+
+    QString error;
+    QVERIFY2(kinitUser(QStringLiteral("Administrator@CORP.EXAMPLE.COM"),
+                       QStringLiteral("Str0ng-Pass!"), &error),
+             qPrintable(error));
+    const QString dcHost = fixture.provisioned.dcHost;
+    const QString server = QStringLiteral("host/%1@CORP.EXAMPLE.COM").arg(dcHost);
+    const QByteArray ticketDer = serviceTicket(server, &error);
+    QVERIFY2(!ticketDer.isEmpty(), qPrintable(error));
+
+    Asn1::Element ticketElement;
+    QVERIFY(Asn1::parse(ticketDer, &ticketElement));
+    QCOMPARE(ticketElement.tag, quint8(0x61));
+    Asn1::Element ticketSequence;
+    QVERIFY(Asn1::parse(ticketElement.value, &ticketSequence));
+    const Asn1::Element *encTag = Asn1::child(ticketSequence, 0xA3);
+    QVERIFY(encTag != nullptr);
+    Asn1::Element encrypted;
+    QVERIFY(Asn1::parse(encTag->value, &encrypted));
+    Asn1::Element etypeElement;
+    QVERIFY(Asn1::parse(Asn1::child(encrypted, 0xA0)->value, &etypeElement));
+    const int etype = int(Asn1::toInteger(etypeElement));
+    Asn1::Element cipherElement;
+    QVERIFY(Asn1::parse(Asn1::child(encrypted, 0xA2)->value, &cipherElement));
+    const QByteArray cipher(reinterpret_cast<const char *>(cipherElement.value.constData()),
+                            int(cipherElement.value.size()));
+
+    Krb5::Principal service;
+    QVERIFY(Krb5::findPrincipal(fixture.server->objects(), server,
+                                QStringLiteral("CORP.EXAMPLE.COM"), &service));
+    const QByteArray serviceKey = service.keyFor(etype);
+    QVERIFY(!serviceKey.isEmpty());
+
+    QByteArray plain;
+    QVERIFY(Krb5::decrypt(etype, 2, serviceKey, cipher, &plain));
+    Asn1::Element part;
+    QVERIFY(Asn1::parse(plain, &part));
+    Asn1::Element fields;
+    QVERIFY(Asn1::parse(part.value, &fields));
+    const Asn1::Element *authData = Asn1::child(fields, 0xAA);
+    QVERIFY2(authData != nullptr, "the host ticket carries no authorization data");
+
+    const QByteArray pac = Pac::extract(authData->value);
+    QVERIFY2(!pac.isEmpty(), "the host ticket's authorization data carries no PAC");
+    Pac::Identity identity;
+    QVERIFY(Pac::readIdentity(pac, &identity));
+    QCOMPARE(identity.userId, quint32(500));
+
+    QByteArray logonInfo;
+    for (quint32 i = 0; i < quint32(quint8(pac.at(0))); ++i) {
+        const int entry = 8 + int(i) * 16;
+        const auto u32 = [&pac](int at) {
+            return quint32(quint8(pac.at(at))) | (quint32(quint8(pac.at(at + 1))) << 8)
+                   | (quint32(quint8(pac.at(at + 2))) << 16)
+                   | (quint32(quint8(pac.at(at + 3))) << 24);
+        };
+        if (u32(entry) == 1) {
+            logonInfo = pac.mid(int(u32(entry + 8)), int(u32(entry + 4)));
+            break;
+        }
+    }
+    QVERIFY(!logonInfo.isEmpty());
+    const quint16 scriptLength =
+        quint16(quint8(logonInfo.at(64)) | (quint16(quint8(logonInfo.at(65))) << 8));
+    QCOMPARE(scriptLength, quint16(18));
+    QVERIFY(logonInfo.contains(Ndr::utf16le(QStringLiteral("logon.cmd"))));
+
+    // The ticket's LogonDomainId is count-prefixed like the SamLogon reply's.
+    const auto u32info = [&logonInfo](int at) {
+        return quint32(quint8(logonInfo.at(at))) | (quint32(quint8(logonInfo.at(at + 1))) << 8)
+               | (quint32(quint8(logonInfo.at(at + 2))) << 16)
+               | (quint32(quint8(logonInfo.at(at + 3))) << 24);
+    };
+    const int domSidAt = int(u32info(152));
+    QVERIFY(domSidAt > 216 && domSidAt + 28 <= logonInfo.size());
+    QCOMPARE(u32info(domSidAt), quint32(4));
+    QCOMPARE(logonInfo.mid(domSidAt + 4, 8), QByteArray::fromHex("0104000000000005"));
+}
+
 void KerberosTest::pacVerifiesWithMitKrb5()
 {
     // Build the PAC with key blocks MIT itself made, so the test proves the
@@ -2117,6 +2258,20 @@ void KerberosTest::pacCarriesLoginProfile()
     QVERIFY(logonInfo.contains(Ndr::utf16le(QStringLiteral("\\\\DC1\\profiles\\alice"))));
     QVERIFY(logonInfo.contains(Ndr::utf16le(QStringLiteral("\\\\DC1\\home\\alice"))));
     QVERIFY(logonInfo.contains(Ndr::utf16le(QStringLiteral("H:"))));
+
+    // LogonDomainId (offset at 152) is an in-structure conformant array: the
+    // maximum count (the four sub-authorities), then the SID.
+    const auto u32info = [&logonInfo](int at) {
+        return quint32(quint8(logonInfo.at(at))) | (quint32(quint8(logonInfo.at(at + 1))) << 8)
+               | (quint32(quint8(logonInfo.at(at + 2))) << 16)
+               | (quint32(quint8(logonInfo.at(at + 3))) << 24);
+    };
+    const int domSidAt = int(u32info(152));
+    QVERIFY(domSidAt > 216 && domSidAt + 28 <= logonInfo.size());
+    QCOMPARE(u32info(domSidAt), quint32(4));
+    QCOMPARE(logonInfo.mid(domSidAt + 4, 8), QByteArray::fromHex("0104000000000005"));
+    QCOMPARE(logonInfo.mid(domSidAt + 12, 16),
+             QByteArray::fromHex("15000000010000000200000003000000"));
 }
 
 QTEST_GUILESS_MAIN(KerberosTest)

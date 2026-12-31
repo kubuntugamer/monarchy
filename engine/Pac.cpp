@@ -384,8 +384,16 @@ QByteArray build(const DirectoryObject &client, const QString &realm, const QStr
         info[pending.headerPos + 3] = info[pending.headerPos + 1];
     }
 
+    // An in-structure conformant array carries its maximum count before the
+    // structure it belongs to (Samba's security.idl, dom_sid2): for
+    // LogonDomainId that is the number of sub-authorities, then the SID
+    // itself — the shape the SamLogon reply's sidArray writes. Without the
+    // count a conformant decoder reads the revision and count bytes as the
+    // count and refuses the whole KERB_VALIDATION_INFO (Samba's NDR answers
+    // "Bad Array Size"), so the Kerberos logon fails and falls back to NTLM.
     align(info, 4);
     setLe32(info, logonDomainIdPos, quint32(info.size()));
+    putLe32(info, quint32(quint8(domainSidBytes.at(1))));
     info.append(domainSidBytes);
     align(info, 4);
 
