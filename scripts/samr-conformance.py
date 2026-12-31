@@ -391,9 +391,10 @@ def main():
 
     # A joined machine is a computer, not a user. The account type on the wire
     # is USER_WORKSTATION_TRUST_ACCOUNT (0x80), which is userAccountControl
-    # 0x1000 in the directory and Domain Computers (515) as its primary group;
-    # storing the wire value instead would mean PASSWD_NOTREQD, and the domain
-    # would hold no computer for a machine that believes it has joined.
+    # 0x1000 in the directory and Domain Computers (515) as its primary group.
+    # SAMR answers this word in its own acct_flags numbering (0x80), not the
+    # directory's; storing the wire value instead would mean PASSWD_NOTREQD,
+    # and the domain would hold no computer for a machine that claims to join.
     machine_name = 'CONF-PC-%s$' % uuid.uuid4().hex[:6].upper()
     machine = None
     try:
@@ -402,7 +403,7 @@ def main():
         machine = made['UserHandle']
         machine_info = samr.hSamrQueryInformationUser2(dce, machine, 21)['Buffer']['All']
         check(MACHINE_USER,
-              machine_info['UserAccountControl'] == 0x1000
+              machine_info['UserAccountControl'] == samr.USER_WORKSTATION_TRUST_ACCOUNT
               and machine_info['PrimaryGroupId'] == 515,
               (machine_info['UserAccountControl'], machine_info['PrimaryGroupId']))
 

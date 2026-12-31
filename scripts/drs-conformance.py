@@ -229,7 +229,8 @@ def run(args):
                 for value_index in range(int(attr['AttrVal']['valCount'])):
                     values.append(_raw(pvalues[value_index]['pVal']))
                 by_attid[attid] = values
-            objects[dn] = {'attrCount': count, 'attrs': by_attid}
+            objects[dn] = {'attrCount': count, 'attrs': by_attid,
+                           'guid': name['Guid']}
             seen += 1
             assert seen < 10000, 'chain does not terminate'
             try:
@@ -246,8 +247,20 @@ def run(args):
             % resp['pdwOutVersion']
         assert resp['pmsgOut']['tag'] == 6, 'tag %d' % resp['pmsgOut']['tag']
         arm = resp['pmsgOut']['V6']
-        assert int(arm['PrefixTableSrc']['PrefixCount']) == 19, \
-            'prefix count %d' % arm['PrefixTableSrc']['PrefixCount']
+        # A stock DC serves its whole 41-entry schema prefix map plus the
+        # trailing schemaInfo entry, not only the 19 entries MS-DRSR 5.12.2
+        # makes mandatory: the extra prefixes are what ids like 0x0023000A
+        # reduce through. The last entry is not an OID prefix: id 0 carrying
+        # the 21-byte schemaInfo blob Samba's prefix-map check requires.
+        table = arm['PrefixTableSrc']
+        assert int(table['PrefixCount']) == 42, \
+            'prefix count %d' % table['PrefixCount']
+        entries = table['pPrefixEntry']
+        assert int(entries[-1]['ndx']) == 0, \
+            'last prefix id %d' % entries[-1]['ndx']
+        info = _raw(entries[-1]['prefix']['elements'])
+        assert len(info) == 21 and info[0] == 0xff, \
+            'schemaInfo blob %r' % info
         assert int(arm['ulExtendedRet']) == 0, 'ulExtendedRet %d' \
             % arm['ulExtendedRet']
         count = int(arm['cNumObjects'])
@@ -270,7 +283,6 @@ def run(args):
             0x00090008,  # userAccountControl
             0x00000000,  # objectClass
             0x00000003,  # cn
-            0x00090002,  # objectGuid
             0x00020001,  # instanceType
         }
         missing = required - set(admin['attrs'])
@@ -282,8 +294,11 @@ def run(args):
         assert sid[:2] == b'\x01\x05', 'objectSid prefix %r' % sid[:4]
         uac = struct.unpack('<I', admin['attrs'][0x00090008][0])[0]
         assert uac & 0x200, 'userAccountControl 0x%x' % uac
-        guid = admin['attrs'][0x00090002][0]
-        assert len(guid) == 16, 'objectGuid length %d' % len(guid)
+        # A stock DC sends objectGUID in the DSNAME, not as an attribute value:
+        # the client puts pName.Guid on the entry itself, so serving it as an
+        # attribute as well makes the client apply objectGUID twice.
+        guid = _raw(admin['guid'])
+        assert len(guid) == 16 and any(guid), 'objectGUID %r' % guid
 
     step('DRSGetNCChanges V6 batch with attribute walk', getnc_batch)
 
