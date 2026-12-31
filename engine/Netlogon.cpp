@@ -15,6 +15,7 @@
 #include "LogonHours.h"
 #include "PasswordAge.h"
 #include "PasswordSettings.h"
+#include "Samr.h"
 #include "WorkstationRestriction.h"
 #include "Ndr.h"
 #include "Ntlm.h"
@@ -1809,7 +1810,8 @@ QByteArray NetlogonServer::samLogon(const QByteArray &stub, bool withAuthenticat
     answer.primaryGid = account.attributes.value(QStringLiteral("primaryGroupID")).toUInt();
     if (answer.primaryGid == 0)
         answer.primaryGid = 513;
-    answer.acctFlags = account.attributes.value(QStringLiteral("userAccountControl")).toUInt();
+    answer.acctFlags = Samr::accountFlagsFor(
+        account.attributes.value(QStringLiteral("userAccountControl")).toUInt());
     answer.logonTime = ntTimeNow();
     answer.logonCount = quint16(previousLogonCount + 1);
     // This logon cleared the failure counter, so the account it leaves behind

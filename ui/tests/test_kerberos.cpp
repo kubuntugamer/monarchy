@@ -16,6 +16,7 @@
 #include "Kdc.h"
 #include "Krb5.h"
 #include "LdapServer.h"
+#include "Ndr.h"
 #include "Ntlm.h"
 #include "Pac.h"
 #include "Provisioner.h"
@@ -992,6 +993,7 @@ private slots:
     void keyVersionAdvancesOnEveryKeyWrite();
     void pacIsSignedAndVerifiable();
     void pacResignsAcrossSignatureSizes();
+    void pacCarriesLoginProfile();
 #ifdef MONARCHY_WITH_KRB5
     void pacVerifiesWithMitKrb5();
     void kerberosBindOverLdap();
@@ -2058,6 +2060,63 @@ void KerberosTest::pacResignsAcrossSignatureSizes()
     QVERIFY(Pac::verify(back, aes));
     QCOMPARE(bufferSize(back, 6), 4 + 12);
     QCOMPARE(bufferSize(back, 7), 4 + 12);
+}
+
+// KERB_VALIDATION_INFO carries the account's logon profile, not empty strings:
+// a Windows 2000 client reads the logon script and the home directory from the
+// PAC of its TGT the same way an NTLM logon reads them from SamLogon.
+void KerberosTest::pacCarriesLoginProfile()
+{
+    DirectoryObject client;
+    client.id = QStringLiteral("CN=alice,CN=Users,DC=corp,DC=example,DC=com");
+    client.name = QStringLiteral("alice");
+    client.type = QStringLiteral("User");
+    client.attributes.insert(QStringLiteral("sAMAccountName"), QStringLiteral("alice"));
+    client.attributes.insert(QStringLiteral("objectSid"), QStringLiteral("S-1-5-21-1-2-3-1100"));
+    client.attributes.insert(QStringLiteral("userAccountControl"), QStringLiteral("512"));
+    client.attributes.insert(QStringLiteral("scriptPath"), QStringLiteral("logon.cmd"));
+    client.attributes.insert(QStringLiteral("profilePath"), QStringLiteral("\\\\DC1\\profiles\\alice"));
+    client.attributes.insert(QStringLiteral("homeDirectory"), QStringLiteral("\\\\DC1\\home\\alice"));
+    client.attributes.insert(QStringLiteral("homeDrive"), QStringLiteral("H:"));
+
+    Pac::Keys keys;
+    keys.serviceKey = Krb5::randomKey(Krb5::kAes256);
+    keys.serviceEtype = Krb5::kAes256;
+    keys.kdcKey = Krb5::randomKey(Krb5::kAes256);
+    keys.kdcEtype = Krb5::kAes256;
+    const QByteArray pac = Pac::build(client, QStringLiteral("CORP.EXAMPLE.COM"),
+                                      QStringLiteral("CORP"), QStringLiteral("S-1-5-21-1-2-3"),
+                                      {client}, keys);
+    QVERIFY(!pac.isEmpty());
+    QVERIFY(Pac::verify(pac, keys));
+
+    const auto u32 = [&pac](int at) {
+        return quint32(quint8(pac.at(at))) | (quint32(quint8(pac.at(at + 1))) << 8)
+               | (quint32(quint8(pac.at(at + 2))) << 16)
+               | (quint32(quint8(pac.at(at + 3))) << 24);
+    };
+    QByteArray logonInfo;
+    for (quint32 i = 0; i < u32(0); ++i) {
+        const int entry = 8 + int(i) * 16;
+        if (u32(entry) == 1) { // PAC_LOGON_INFO
+            logonInfo = pac.mid(int(u32(entry + 8)), int(u32(entry + 4)));
+            break;
+        }
+    }
+    QVERIFY(!logonInfo.isEmpty());
+    const auto len = [&logonInfo](int at) {
+        return quint16(quint8(logonInfo.at(at)) | (quint16(quint8(logonInfo.at(at + 1))) << 8));
+    };
+    // Six FILETIMEs, then the six UNICODE_STRINGs: LogonScript at 64,
+    // ProfilePath at 72, HomeDirectory at 80, HomeDirectoryDrive at 88.
+    QCOMPARE(len(64), quint16(18));
+    QCOMPARE(len(72), quint16(QStringLiteral("\\\\DC1\\profiles\\alice").size() * 2));
+    QCOMPARE(len(80), quint16(QStringLiteral("\\\\DC1\\home\\alice").size() * 2));
+    QCOMPARE(len(88), quint16(4));
+    QVERIFY(logonInfo.contains(Ndr::utf16le(QStringLiteral("logon.cmd"))));
+    QVERIFY(logonInfo.contains(Ndr::utf16le(QStringLiteral("\\\\DC1\\profiles\\alice"))));
+    QVERIFY(logonInfo.contains(Ndr::utf16le(QStringLiteral("\\\\DC1\\home\\alice"))));
+    QVERIFY(logonInfo.contains(Ndr::utf16le(QStringLiteral("H:"))));
 }
 
 QTEST_GUILESS_MAIN(KerberosTest)

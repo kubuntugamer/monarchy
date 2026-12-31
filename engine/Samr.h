@@ -131,6 +131,10 @@ enum Opnum : quint16 {
 
 Rpc::Interface interface();
 
+// Maps AD userAccountControl bits to SAMR's ACB acct_flags bits, the numbering
+// NETLOGON's SamLogon reply carries in the same word (Samba pdb_get_acct_ctrl).
+quint32 accountFlagsFor(quint32 control);
+
 } // namespace Samr
 
 class SamrServer : public QObject

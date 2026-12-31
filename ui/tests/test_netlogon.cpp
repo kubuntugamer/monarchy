@@ -537,6 +537,7 @@ private slots:
     void allowsAnAgedPasswordThatNeverExpires();
     void interactiveAndServiceLogonClasses_data();
     void interactiveAndServiceLogonClasses();
+    void logonReplyCarriesAccountFlagsAndProfile();
     void passwordSet2WritesTheMachineHash();
     void oneChannelStepsAcrossBothNames();
     void rejectsAChannelCredentialFromTheWrongPassword();
@@ -1169,6 +1170,56 @@ void NetlogonTest::interactiveAndServiceLogonClasses()
     // A validated password logon is recorded on the account like a network one.
     QCOMPARE(logon.writtenDn, QStringLiteral("CN=alice,CN=Users,DC=corp,DC=example,DC=com"));
     QCOMPARE(logon.writtenAttributes.value(QStringLiteral("logonCount")), QStringLiteral("1"));
+}
+
+// The reply's acct_flags word is SAMR's ACB numbering, not the raw AD
+// userAccountControl, and the profile strings come from the account's
+// attributes: a Windows 2000 client reads the logon script and the home
+// directory off this reply.
+void NetlogonTest::logonReplyCarriesAccountFlagsAndProfile()
+{
+    QMap<QString, QString> attributes;
+    attributes.insert(QStringLiteral("scriptPath"), QStringLiteral("logon.cmd"));
+    attributes.insert(QStringLiteral("profilePath"), QStringLiteral("\\\\DC1\\profiles\\alice"));
+    attributes.insert(QStringLiteral("homeDirectory"), QStringLiteral("\\\\DC1\\home\\alice"));
+    attributes.insert(QStringLiteral("homeDrive"), QStringLiteral("H:"));
+    WorkstationLogon logon;
+    prepareWorkstationLogon(&logon, QString(), attributes);
+    QVERIFY(logon.channel.ok);
+
+    const quint32 timestamp = 67;
+    const QByteArray credential = nextCredential(logon.channel.seed, timestamp,
+                                                 logon.channel.sessionKey, logon.channel.flags, false);
+    QByteArray request;
+    appendLe32(request, 0);
+    appendPointerString(request, QStringLiteral("DC1"), 0x00021000u);
+    appendLe32(request, 0x00021001u);
+    request.append(authenticatorRequest(credential, timestamp));
+    appendLe32(request, 0x00021002u);
+    request.append(QByteArray(12, '\0'));
+    appendLe16(request, 1);
+    appendLe16(request, 1);
+    appendLe32(request, 0x00021003u);
+    appendPasswordLogon(request, 3, logon.userHash, logon.channel.sessionKey,
+                        QStringLiteral("WS1"));
+
+    const QByteArray reply = logon.server.handleCall(Netlogon::OpLogonSamLogon, request);
+    QVERIFY2(reply.size() > 24, qPrintable(QStringLiteral("SamLogon returned %1 bytes")
+                                               .arg(reply.size())));
+    QCOMPARE(readLe16(reply, 16), quint16(3)); // validation level asked for
+    // The base struct starts after the return authenticator, timestamp,
+    // validation level, pad and the union pointer.
+    const int fixed = 24;
+    QCOMPARE(readLe32(reply, fixed + 164), quint32(0x10)); // ACB_NORMAL, not UAC 0x200
+    QCOMPARE(readLe16(reply, fixed + 64), quint16(18));    // "logon.cmd" = 9 chars
+    QVERIFY(readLe32(reply, fixed + 68) != 0);
+    QCOMPARE(readLe16(reply, fixed + 72), quint16(QStringLiteral("\\\\DC1\\profiles\\alice").size() * 2));
+    QCOMPARE(readLe16(reply, fixed + 80), quint16(QStringLiteral("\\\\DC1\\home\\alice").size() * 2));
+    QCOMPARE(readLe16(reply, fixed + 88), quint16(4)); // "H:"
+    QVERIFY(reply.contains(Ndr::utf16le(QStringLiteral("logon.cmd"))));
+    QVERIFY(reply.contains(Ndr::utf16le(QStringLiteral("\\\\DC1\\profiles\\alice"))));
+    QVERIFY(reply.contains(Ndr::utf16le(QStringLiteral("\\\\DC1\\home\\alice"))));
+    QVERIFY(reply.contains(Ndr::utf16le(QStringLiteral("H:"))));
 }
 
 void NetlogonTest::secureChannelNegotiatesCrypto()

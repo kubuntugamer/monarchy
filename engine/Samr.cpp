@@ -992,6 +992,11 @@ QByteArray sidForRid(const QString &domainSid, quint32 rid)
 
 namespace Samr {
 
+quint32 accountFlagsFor(quint32 control)
+{
+    return ::accountFlagsFor(control);
+}
+
 Rpc::Interface interface()
 {
     Rpc::Interface iface;

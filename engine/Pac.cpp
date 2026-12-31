@@ -295,6 +295,10 @@ QByteArray build(const DirectoryObject &client, const QString &realm, const QStr
     const quint32 uac =
         client.attributes.value(QStringLiteral("userAccountControl")).toUInt();
     const QString fullName = client.attributes.value(QStringLiteral("displayName"));
+    const QString logonScript = client.attributes.value(QStringLiteral("scriptPath"));
+    const QString profilePath = client.attributes.value(QStringLiteral("profilePath"));
+    const QString homeDirectory = client.attributes.value(QStringLiteral("homeDirectory"));
+    const QString homeDrive = client.attributes.value(QStringLiteral("homeDrive"));
     const QString logonServer = netbios;
 
     QByteArray info;
@@ -358,10 +362,10 @@ QByteArray build(const DirectoryObject &client, const QString &realm, const QStr
     const QList<PendingString> strings = {
         {effectiveNamePos, account},
         {fullNamePos, fullName},
-        {logonScriptPos, QString()},
-        {profilePathPos, QString()},
-        {homeDirPos, QString()},
-        {homeDrivePos, QString()},
+        {logonScriptPos, logonScript},
+        {profilePathPos, profilePath},
+        {homeDirPos, homeDirectory},
+        {homeDrivePos, homeDrive},
         {logonServerPos, logonServer},
         {logonDomainPos, netbios}};
 
