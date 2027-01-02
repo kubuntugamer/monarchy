@@ -728,6 +728,7 @@ void NtlmTest::spnegoWrapsTheNtlmChallenge()
     QCOMPARE(outerTag, quint8(0x30));
 
     QByteArray negState;
+    QByteArray supportedMech;
     QByteArray mechToken;
     int fieldPos = 0;
     while (fieldPos < respFields.size()) {
@@ -741,6 +742,8 @@ void NtlmTest::spnegoWrapsTheNtlmChallenge()
             QByteArray value;
             if (takeTLV(fieldValue, innerPos, &innerTag, &value))
                 negState = value;
+        } else if (fieldTag == 0xa1) { // supportedMech
+            supportedMech = fieldValue;
         } else if (fieldTag == 0xa2) { // responseToken
             int innerPos = 0;
             quint8 innerTag = 0;
@@ -750,6 +753,8 @@ void NtlmTest::spnegoWrapsTheNtlmChallenge()
         }
     }
     QCOMPARE(negState, QByteArray(1, char(1))); // accept-incomplete
+    // RFC 2478: the first reply names the accepted mechanism.
+    QCOMPARE(supportedMech, QByteArray::fromHex("060a2b06010401823702020a"));
     QVERIFY(mechToken.startsWith("NTLMSSP\0"));
     QCOMPARE(Ntlm::messageType(mechToken), 2);
 

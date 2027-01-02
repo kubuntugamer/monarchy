@@ -2831,10 +2831,14 @@ QByteArray LdapServer::handleSaslBind(ClientState *st, int msgId, const QByteArr
         // A GSS-SPNEGO negotiation takes its answers as NegTokenResp tokens: a
         // bare NTLMSSP CHALLENGE here is not a SPNEGO message at all, and
         // Samba's client stops the whole bind on it with `Invalid SPNEGO
-        // request` followed by NT_STATUS_INVALID_PARAMETER. The mechanism was
-        // settled by the NegTokenInit, so supportedMech is not repeated.
+        // request` followed by NT_STATUS_INVALID_PARAMETER. This first reply
+        // names the mechanism it accepted, as RFC 2478 (Windows 2000's SPNEGO)
+        // requires when negResult is accept-incomplete; RFC 4178 allows it only
+        // in the first reply from the target.
         const QByteArray reply = spnego
-                                     ? Gss::spnegoResponse(1, QString(), challenge)
+                                     ? Gss::spnegoResponse(
+                                           1, QStringLiteral("1.3.6.1.4.1.311.2.2.10"),
+                                           challenge)
                                      : challenge;
         return makeBindResponse(msgId, 14, reply); // saslBindInProgress
     }
@@ -2968,9 +2972,14 @@ QByteArray LdapServer::handleGssapiBind(ClientState *st, int msgId,
         // GSS-SPNEGO carries a bare NegTokenResp; only the GSSAPI mechanism wraps
         // its token in the 0x60 InitialContextToken, and a client that offered
         // GSS-SPNEGO reads a 0x60 as a second negTokenInit — Samba answered
-        // NT_STATUS_INVALID_PARAMETER for the whole bind on exactly that.
+        // NT_STATUS_INVALID_PARAMETER for the whole bind on exactly that. This
+        // first reply names the mechanism it accepted, as RFC 2478 requires;
+        // a Windows offer may name Microsoft's spelling of Kerberos only.
+        QString acceptedMech = QStringLiteral("1.2.840.113554.1.2.2");
+        if (credentials.contains(Gss::kMsKrb5MechOid))
+            acceptedMech = QStringLiteral("1.2.840.48018.1.2.2");
         const QByteArray reply = spnego
-                                     ? Gss::spnegoResponse(0, QString(), result.replyToken)
+                                     ? Gss::spnegoResponse(0, acceptedMech, result.replyToken)
                                      : result.replyToken;
         return makeBindResponse(msgId, 14, reply); // saslBindInProgress
     }
