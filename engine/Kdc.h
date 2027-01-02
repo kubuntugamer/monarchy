@@ -24,6 +24,9 @@ struct KerberosRealmConfig {
     QString netbios = QStringLiteral("MONARCHY");
     QString domainSid;
     QString dcHost;
+    // The DC's NetBIOS name, which the PAC carries as LogonServer. Derived
+    // from dcHost when left empty.
+    QString dcNetbios;
 };
 
 // A Kerberos 5 KDC (RFC 4120) for the directory: password pre-authentication,

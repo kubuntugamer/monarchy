@@ -28,12 +28,16 @@ struct Keys {
 };
 
 // Builds a PAC for `client`. Group RIDs come from the groups in `directory`
-// that list the client, the primary group is Domain Users (513). `authtime`
-// is the ticket's authentication time, which the PAC carries in its
+// that list the client, the primary group is Domain Users (513). `netbios` is
+// the domain's NetBIOS name (LogonDomainName), `logonServer` the DC's own
+// NetBIOS name (LogonServer) — the client builds its logon-script path from
+// that name, so it must be a host the client can reach, not the domain.
+// `authtime` is the ticket's authentication time, which the PAC carries in its
 // PAC_CLIENT_INFO so verifiers can match it against the ticket.
 QByteArray build(const DirectoryObject &client, const QString &realm, const QString &netbios,
-                 const QString &domainSid, const QList<DirectoryObject> &directory,
-                 const Keys &keys, qint64 authtime = 0);
+                 const QString &logonServer, const QString &domainSid,
+                 const QList<DirectoryObject> &directory, const Keys &keys,
+                 qint64 authtime = 0);
 
 // Re-signs an existing PAC for a new service (TGT -> service ticket).
 QByteArray resign(const QByteArray &pac, const Keys &keys);

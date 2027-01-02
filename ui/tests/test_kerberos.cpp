@@ -1699,6 +1699,20 @@ void KerberosTest::hostTicketPacCarriesTheLogonProfile()
     QVERIFY(domSidAt > 216 && domSidAt + 28 <= logonInfo.size());
     QCOMPARE(u32info(domSidAt), quint32(4));
     QCOMPARE(logonInfo.mid(domSidAt + 4, 8), QByteArray::fromHex("0104000000000005"));
+
+    // LogonServer (offset 136) is the DC's own NetBIOS name, not the domain:
+    // the client builds \\<LogonServer>\NETLOGON\<LogonScript> from it.
+    const QString dcName = dcHost.section(QLatin1Char('.'), 0, 0).toUpper();
+    const quint16 serverLength =
+        quint16(quint8(logonInfo.at(136)) | (quint16(quint8(logonInfo.at(137))) << 8));
+    QCOMPARE(serverLength, quint16(dcName.size() * 2));
+    QCOMPARE(QString::fromUtf16(
+                 reinterpret_cast<const char16_t *>(logonInfo.constData() + int(u32info(140))),
+                 qsizetype(serverLength / 2)),
+             dcName);
+    // UserAccountControl (offset 164) is SAMR account flags: NORMAL_ACCOUNT
+    // (0x200) in the directory reads ACB_NORMAL (0x10) here, as in SamLogon.
+    QCOMPARE(u32info(164), quint32(0x10));
 }
 
 void KerberosTest::pacVerifiesWithMitKrb5()
@@ -1732,7 +1746,8 @@ void KerberosTest::pacVerifiesWithMitKrb5()
 
     const qint64 authtime = QDateTime::currentSecsSinceEpoch();
     const QByteArray pac = Pac::build(client, QStringLiteral("CORP.EXAMPLE.COM"),
-                                      QStringLiteral("CORP"), QStringLiteral("S-1-5-21-1-2-3"),
+                                      QStringLiteral("CORP"), QStringLiteral("DC1"),
+                                      QStringLiteral("S-1-5-21-1-2-3"),
                                       {client}, keys, authtime);
     QVERIFY(!pac.isEmpty());
 
@@ -2096,7 +2111,8 @@ void KerberosTest::pacIsSignedAndVerifiable()
     keys.kdcEtype = Krb5::kAes256;
 
     const QByteArray pac = Pac::build(client, QStringLiteral("CORP.EXAMPLE.COM"),
-                                      QStringLiteral("CORP"), QStringLiteral("S-1-5-21-1-2-3"),
+                                      QStringLiteral("CORP"), QStringLiteral("DC1"),
+                                      QStringLiteral("S-1-5-21-1-2-3"),
                                       {client, admins}, keys);
     QVERIFY(!pac.isEmpty());
     QVERIFY(Pac::verify(pac, keys));
@@ -2148,7 +2164,8 @@ void KerberosTest::pacResignsAcrossSignatureSizes()
     aes.kdcEtype = Krb5::kAes256;
 
     const QByteArray pac = Pac::build(client, QStringLiteral("CORP.EXAMPLE.COM"),
-                                      QStringLiteral("CORP"), QStringLiteral("S-1-5-21-1-2-3"),
+                                      QStringLiteral("CORP"), QStringLiteral("DC1"),
+                                      QStringLiteral("S-1-5-21-1-2-3"),
                                       {client}, aes);
     QVERIFY(!pac.isEmpty());
     // 12-byte AES signatures in the PAC a TGT carries.
@@ -2226,7 +2243,8 @@ void KerberosTest::pacCarriesLoginProfile()
     keys.kdcKey = Krb5::randomKey(Krb5::kAes256);
     keys.kdcEtype = Krb5::kAes256;
     const QByteArray pac = Pac::build(client, QStringLiteral("CORP.EXAMPLE.COM"),
-                                      QStringLiteral("CORP"), QStringLiteral("S-1-5-21-1-2-3"),
+                                      QStringLiteral("CORP"), QStringLiteral("DC1"),
+                                      QStringLiteral("S-1-5-21-1-2-3"),
                                       {client}, keys);
     QVERIFY(!pac.isEmpty());
     QVERIFY(Pac::verify(pac, keys));
@@ -2272,6 +2290,20 @@ void KerberosTest::pacCarriesLoginProfile()
     QCOMPARE(logonInfo.mid(domSidAt + 4, 8), QByteArray::fromHex("0104000000000005"));
     QCOMPARE(logonInfo.mid(domSidAt + 12, 16),
              QByteArray::fromHex("15000000010000000200000003000000"));
+
+    // LogonServer is the DC's name, LogonDomainName the domain's, and the
+    // account-control word is SAMR's ACB_NORMAL (0x10) for a plain account.
+    QCOMPARE(len(136), quint16(6)); // "DC1"
+    QCOMPARE(len(144), quint16(8)); // "CORP"
+    QCOMPARE(QString::fromUtf16(
+                 reinterpret_cast<const char16_t *>(logonInfo.constData() + int(u32info(140))),
+                 qsizetype(3)),
+             QStringLiteral("DC1"));
+    QCOMPARE(QString::fromUtf16(
+                 reinterpret_cast<const char16_t *>(logonInfo.constData() + int(u32info(148))),
+                 qsizetype(4)),
+             QStringLiteral("CORP"));
+    QCOMPARE(u32info(164), quint32(0x10));
 }
 
 QTEST_GUILESS_MAIN(KerberosTest)

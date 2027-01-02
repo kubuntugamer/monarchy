@@ -8,6 +8,7 @@
 
 #include "Asn1.h"
 #include "Krb5.h"
+#include "Samr.h"
 
 namespace {
 
@@ -251,8 +252,8 @@ quint32 ridOf(const DirectoryObject &object)
 }
 
 QByteArray build(const DirectoryObject &client, const QString &realm, const QString &netbios,
-                 const QString &domainSid, const QList<DirectoryObject> &directory,
-                 const Keys &keys, qint64 authtime)
+                 const QString &logonServer, const QString &domainSid,
+                 const QList<DirectoryObject> &directory, const Keys &keys, qint64 authtime)
 {
     Q_UNUSED(realm)
     const QString account = client.attributes.value(QStringLiteral("sAMAccountName"));
@@ -292,14 +293,17 @@ QByteArray build(const DirectoryObject &client, const QString &realm, const QStr
 
     const qint64 pwdLastSet =
         client.attributes.value(QStringLiteral("pwdLastSet")).toLongLong();
-    const quint32 uac =
-        client.attributes.value(QStringLiteral("userAccountControl")).toUInt();
+    // MS-PAC 2.5: UserAccountControl holds the account control flags of
+    // [MS-SAMR] 2.2.1.2, not AD's userAccountControl bits — the same numbering
+    // the SamLogon reply's acct_flags uses. Translating keeps a plain user
+    // ACB_NORMAL (0x10) instead of ACB_PWNOEXP (0x200) with no account type.
+    const quint32 uac = Samr::accountFlagsFor(
+        client.attributes.value(QStringLiteral("userAccountControl")).toUInt());
     const QString fullName = client.attributes.value(QStringLiteral("displayName"));
     const QString logonScript = client.attributes.value(QStringLiteral("scriptPath"));
     const QString profilePath = client.attributes.value(QStringLiteral("profilePath"));
     const QString homeDirectory = client.attributes.value(QStringLiteral("homeDirectory"));
     const QString homeDrive = client.attributes.value(QStringLiteral("homeDrive"));
-    const QString logonServer = netbios;
 
     QByteArray info;
     info.reserve(int(kLogonInfoSize) + 256);

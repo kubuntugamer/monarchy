@@ -329,6 +329,8 @@ void Kdc::setRealm(const KerberosRealmConfig &config)
     m_config.realm = Krb5::canonicalRealm(config.realm);
     if (m_config.netbios.isEmpty())
         m_config.netbios = m_config.realm.section(QLatin1Char('.'), 0, 0);
+    if (m_config.dcNetbios.isEmpty())
+        m_config.dcNetbios = m_config.dcHost.section(QLatin1Char('.'), 0, 0).toUpper();
 }
 
 void Kdc::setObjects(const QList<DirectoryObject> &objects)
@@ -805,7 +807,8 @@ QByteArray Kdc::issueAsRep(const KdcRequest &request, const Krb5::Principal &cli
         if (object.id.compare(client.dn, Qt::CaseInsensitive) != 0)
             continue;
         const QByteArray pac = Pac::build(object, realm, m_config.netbios,
-                                          m_config.domainSid, directory(), pacKeys, now);
+                                          m_config.dcNetbios, m_config.domainSid,
+                                          directory(), pacKeys, now);
         if (!pac.isEmpty())
             authorizationData = Pac::authorizationData(pac);
         break;
