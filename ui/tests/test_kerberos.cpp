@@ -1669,6 +1669,7 @@ void KerberosTest::hostTicketPacCarriesTheLogonProfile()
     Pac::Identity identity;
     QVERIFY(Pac::readIdentity(pac, &identity));
     QCOMPARE(identity.userId, quint32(500));
+    QVERIFY(identity.isMemberOf(513));
 
     QByteArray logonInfo;
     for (quint32 i = 0; i < quint32(quint8(pac.at(0))); ++i) {
@@ -2290,6 +2291,17 @@ void KerberosTest::pacCarriesLoginProfile()
     QCOMPARE(logonInfo.mid(domSidAt + 4, 8), QByteArray::fromHex("0104000000000005"));
     QCOMPARE(logonInfo.mid(domSidAt + 12, 16),
              QByteArray::fromHex("15000000010000000200000003000000"));
+
+    // GroupIds (offset at 112) is an NDR conformant array of GROUP_MEMBERSHIP:
+    // the maximum count, then each group's RelativeId and Attributes.
+    const int groupsAt = int(u32info(112));
+    QVERIFY(groupsAt > 216 && groupsAt + 12 <= logonInfo.size());
+    QCOMPARE(u32info(groupsAt), quint32(1));      // Domain Users only
+    QCOMPARE(u32info(groupsAt + 4), quint32(513)); // RelativeId
+    QCOMPARE(u32info(groupsAt + 8), quint32(7));   // SE_GROUP_MANDATORY|DEFAULT|ENABLED
+    Pac::Identity identity;
+    QVERIFY(Pac::readIdentity(pac, &identity));
+    QCOMPARE(identity.groupIds, QList<quint32>{513});
 
     // LogonServer is the DC's name, LogonDomainName the domain's, and the
     // account-control word is SAMR's ACB_NORMAL (0x10) for a plain account.

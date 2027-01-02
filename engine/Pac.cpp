@@ -401,9 +401,17 @@ QByteArray build(const DirectoryObject &client, const QString &realm, const QStr
     info.append(domainSidBytes);
     align(info, 4);
 
+    // GroupIds is a conformant array of GROUP_MEMBERSHIP (MS-PAC 2.2.2): the
+    // array's maximum count, then each group's RelativeId and Attributes
+    // (SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED).
+    // A bare list of RIDs is half the size a decoder reads and makes it fail
+    // the whole KERB_VALIDATION_INFO, so the Kerberos logon cannot use the PAC.
     setLe32(info, groupIdsPos, quint32(info.size()));
-    for (const quint32 rid : groupRids)
+    putLe32(info, quint32(groupRids.size()));
+    for (const quint32 rid : groupRids) {
         putLe32(info, rid);
+        putLe32(info, 7u);
+    }
     align(info, 8);
 
     // PACTYPE: cBuffers, Version, then one PAC_INFO_BUFFER per buffer. The two
@@ -645,8 +653,11 @@ bool readIdentity(const QByteArray &pac, Identity *identity)
     const quint32 groups = readLe32(info, 108);
     const int groupOffset = int(readLe32(info, 112));
     identity->groupIds.clear();
+    if (groups != 0 && (groupOffset <= 0 || groupOffset + 4 > info.size()))
+        return false;
     for (quint32 i = 0; i < groups; ++i) {
-        const int pos = groupOffset + int(i) * 4;
+        // The array's maximum count sits before the GROUP_MEMBERSHIP entries.
+        const int pos = groupOffset + 4 + int(i) * 8;
         if (pos < 0 || pos + 4 > info.size())
             return false;
         identity->groupIds.append(readLe32(info, pos));
